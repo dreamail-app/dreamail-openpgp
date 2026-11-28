@@ -1,5 +1,5 @@
-//! Safe Rust side of DreaMail's OpenPGP engine (scope B): verify detached
-//! and cleartext signatures, decrypt, and read keys. Stateless: every call
+//! Safe Rust side of DreaMail's OpenPGP engine: incoming and outgoing
+//! operations, with cryptography delegated to rPGP. Stateless: every call
 //! receives the certificates and secret keys it may use; the app stores them
 //! (Keychain, encrypted database), not this crate.
 //!
@@ -11,6 +11,8 @@
 //!
 //! Nothing here logs. The process must not install a `log` logger: rPGP logs
 //! packet details at debug level.
+
+pub mod outbound;
 
 use std::io::{BufReader, Cursor, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +44,16 @@ pub const CLOCK_SKEW_SECS: u64 = 600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineError {
+    InvalidOptions,
+    PolicyViolation,
+    KeyExpired,
+    KeyRevoked,
+    NoSigningKey,
+    NoEncryptionKey,
+    BadPassphrase,
+    RecipientKeyNotAccepted,
+    NoCommonAlgorithm,
+    RandomnessUnavailable,
     Malformed,
     NoSecretKey,
     PassphraseRequired,
@@ -70,6 +82,9 @@ pub enum Validity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeySummary {
+    pub algorithm: String,
+    pub version: u8,
+    pub subkeys: Vec<outbound::SubkeySummary>,
     pub fingerprint: String,
     pub user_ids: Vec<String>,
     pub has_secret: bool,
@@ -123,7 +138,7 @@ pub fn system_time(unix_secs: i64) -> Result<SystemTime, EngineError> {
     if unix_secs <= 0 {
         return Err(EngineError::Internal);
     }
-    Ok(UNIX_EPOCH + std::time::Duration::from_secs(unix_secs as u64))
+    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix_secs as u64)).ok_or(EngineError::Internal)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -436,6 +451,9 @@ impl<'a> Cert<'a> {
 
     fn summary(&self, has_secret: bool, now: SystemTime) -> KeySummary {
         KeySummary {
+            algorithm: format!("{:?}", self.cert.primary_key.algorithm()),
+            version: self.cert.primary_key.version().into(),
+            subkeys: outbound::inspect_subkeys(self.cert, now),
             fingerprint: hex(self.cert.primary_key.fingerprint().as_bytes()),
             user_ids: self.users.iter()
                 .filter(|(_, revoked)| !revoked)

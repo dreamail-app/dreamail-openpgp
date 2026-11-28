@@ -48,6 +48,17 @@ jobs:
       - name: Test
         run: cargo test --locked --offline
 
+      - name: Check outbound interoperability with OpenPGP.js
+        run: |
+          npm ci --ignore-scripts --prefix ../scripts/interop
+          for profile in modern nist_curves; do
+            scratch=$(mktemp -d "$RUNNER_TEMP/outbound-$profile.XXXXXX")
+            cargo run --locked --offline --example outbound_interop -- export "$scratch" "$profile"
+            node ../scripts/interop/check.mjs "$scratch"
+            cargo run --locked --offline --example outbound_interop -- verify "$scratch" "$profile"
+            rm -rf -- "$scratch"
+          done
+
       - name: Clippy
         run: cargo clippy --locked --offline --all-targets -- -D warnings
 
@@ -112,3 +123,9 @@ jobs:
               -o "$RUNNER_TEMP/link_check_$arch"
           done
           "$RUNNER_TEMP/link_check_arm64"
+          for arch in arm64 x86_64; do
+            swiftc -target "$arch-apple-macosx14.0" \
+              -I rust/include scripts/smoke/outbound.swift "$lib" \
+              -o "$RUNNER_TEMP/swift_outbound_$arch"
+          done
+          "$RUNNER_TEMP/swift_outbound_arm64"

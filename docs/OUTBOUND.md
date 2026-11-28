@@ -1,0 +1,214 @@
+# Outbound OpenPGP API (policy v1)
+
+The C ABI can be imported by Swift through `DreaMailRPGP`'s existing module
+map. It now supports key generation, detached signatures, encryption and
+sign-then-encrypt. Existing entry points and `DMResult` layout are unchanged.
+The owner approved this scope extension on 28 November 2026.
+
+## Defaults
+
+- `modern`: v6 Ed25519 certification primary, separate Ed25519 signing subkey
+  and X25519 encryption subkey. `nist_curves` substitutes ECDSA/ECDH P-256.
+- SHA-256 for all newly generated signatures, including certifications,
+  bindings and revocations. Caller-provided clock, two-year expiry by default.
+- SEIPD v2, AES-256-GCM; AES-128-GCM only when it is the strongest common
+  permitted recipient preference. No compression or legacy fallback.
+- Every generated secret component: Argon2id (64 MiB, 3 passes, parallelism 1)
+  and AES-256-GCM. Independent random salt/nonce for each component.
+- Revocation output: an armored public certificate with a valid primary-key
+  revocation. Store it securely; importing it should revoke the original key.
+
+`modern` is not a claim of NIST/FIPS validation. X25519 and Argon2id are not
+an assertion of NIST approval. Even the `nist_curves` profile does not provide
+FIPS module validation. Outbound RSA key transport (PKCS#1 v1.5), legacy
+hashes and unauthenticated encryption are not offered. Incoming historical
+mail retains its separate policy.
+
+The modern profile is deliberately restrictive: no assumption is made that
+all versions of Thunderbird, eM Client, GPG Mail, GnuPG or KMail can read it.
+Qualify actual client versions before advertising compatibility. OpenPGP v6,
+SEIPD v2 and LibrePGP's OCB packets are distinct formats.
+
+Recommended **application** defaults (also reported in capabilities): signing
+and encryption off until configured; offer always-sign as an explicit choice;
+turn signing on when encryption is requested; encrypt to the sender too;
+PGP/MIME; public-key attachment/publication off; five-minute passphrase cache
+in memory. The library does not enforce UI preferences, Keychain, MIME,
+network access, address-to-key trust, Bcc separation or draft storage.
+The app must use separately encrypted copies for Bcc and must never silently
+send a protected draft/message in cleartext after an error.
+
+## Ownership, options and errors
+
+Every new input is `DMInput { const uint8_t *ptr; size_t len; }`, borrowed for
+one synchronous call. Null is accepted only with zero length. All nonempty
+pointers must reference readable memory; no C API can validate arbitrary
+addresses. Calls can be expensive: invoke them off the main thread. Do not
+install a `log` logger in the host process.
+
+Options are UTF-8 JSON, at most 16 KiB. Unknown/duplicate fields and unknown
+schema versions fail. `schema_version` defaults to `1`. Never put passphrases
+or secret material in options: use the separate byte inputs. Passphrases are
+nonempty byte strings up to 1024 bytes. Key bundles are at most 1 MiB, with at
+most 32 selected encryption certificates including the sender. Payloads and
+complete armored output are bounded by the existing 48 MiB limit.
+
+`DMResult.json` contains `ok`, metadata or an error string; `.data` contains
+the armored signature/message. Always call `dm_pgp_free` exactly once.
+Generation returns `DMKeyMaterialResult` with separate `json`, `public_key`,
+`secret_key`, `revocation` buffers; free the entire result exactly once with
+`dm_pgp_free_key_material`, also after an error. Both free functions zero
+buffers. Copy any needed bytes before freeing; the caller owns and must
+protect its copies. No persistent key handles or logging are introduced.
+
+Errors include `invalid_options`, `policy_violation`, `key_expired`,
+`key_revoked`, `no_signing_key`, `no_encryption_key`, `bad_passphrase`,
+`passphrase_required`, `recipient_key_not_accepted`, `no_common_algorithm`,
+`randomness_unavailable`, `too_large`, `malformed`, `no_secret_key`, `internal`.
+Failures return empty data/material buffers. There is no unencrypted retry.
+
+## Calls
+
+### `dm_pgp_capabilities()`
+
+Returns `{"ok":true,"capabilities":{...}}`: policy/schema versions, profiles,
+defaults, supported operations and bounds. Query this before enabling UI.
+
+### `dm_pgp_generate_key(options, passphrase, now_unix)`
+
+```json
+{"schema_version":1,"user_id":"Alice <alice@example.org>",
+ "profile":"modern","expires_in_secs":63072000}
+```
+
+Only `user_id` is required; the other values above are defaults. Rejects
+control characters, user IDs over 1024 UTF-8 bytes, zero expiry and expiry
+beyond ten years. Outbound timestamps must fit OpenPGP's 32-bit time range.
+Returns public/secret/revocation material and `key`, `profile`, `policy_version`
+in JSON. Persist the protected key and backup before enabling it for sending.
+
+### `dm_pgp_sign_detached(data, secret, passphrase, options, now_unix)`
+
+```json
+{"schema_version":1,"signing_key_fingerprint":"FULL_SUBKEY_FINGERPRINT"}
+```
+
+`{}` is valid: choose the newest usable signing subkey, with fingerprint as a
+deterministic tie-breaker. Explicit selection must be a full fingerprint,
+not a short key ID. This release signs with native Ed25519 or P-256 subkeys;
+it does not sign with a primary key or RSA/legacy EdDSA. Both the binding and
+signing subkey's back-signature must verify and be valid. Encrypted signing
+subkeys must use bounded Argon2id/AES-256-GCM protection; unsupported imported
+protection is rejected rather than running arbitrary expensive KDF settings.
+
+The input bytes are signed without text normalization. For PGP/MIME, the app
+must supply the final canonical MIME entity (headers, body and attachments).
+JSON reports `hash: "sha256"`; build `multipart/signed` in the app afterward.
+
+### `dm_pgp_plan_encryption(certs, options, now_unix)`
+
+```json
+{"schema_version":1,
+ "recipient_fingerprints":["FULL_ACCEPTED_RECIPIENT_PRIMARY_FINGERPRINT"],
+ "sender_fingerprint":"FULL_SENDER_PRIMARY_FINGERPRINT",
+ "encryption_keys":{"FULL_RECIPIENT_PRIMARY_FINGERPRINT":"FULL_SUBKEY_FINGERPRINT"}}
+```
+
+The first two fingerprint fields are required; `encryption_keys` is optional.
+Keys in that map must be canonical uppercase primary fingerprints from the
+selected set. Other fingerprint values accept either case. Without a subkey
+pin, select the newest valid X25519/P-256 encryption subkey. Certificates with
+missing or invalid bindings, revocations, expiry or future creation times do
+not become usable. Only authenticated preferences with SEIPD v2 and a common
+AES/GCM pair are eligible. Extra certificates in a bundle are never added as
+recipients automatically. Duplicate certificates for a selected fingerprint
+are rejected; the app must merge certificate updates before calling.
+
+The supplied fingerprints are the **app's explicit acceptance decision**.
+The engine cannot infer trust or email ownership from a public key. Sender
+is always included and deduplicated. The plan reports `cipher`, `aead`,
+`seipd_version`, `policy_version` and the primary/subkey fingerprints selected.
+It is informational; encryption repeats all validation against its inputs.
+A planner failure is an error code, not a partial list of accepted recipients.
+
+### `dm_pgp_encrypt(data, certs, options, now_unix)`
+
+Uses the same encryption options and returns an armored OpenPGP message plus
+`plan` in JSON. Every call obtains fresh cryptographic randomness/session
+material. The app builds the outer PGP/MIME `multipart/encrypted` container.
+The inner literal filename is empty and compression is disabled.
+
+### `dm_pgp_sign_encrypt(data, certs, options, secret, passphrase, signing_options, now_unix)`
+
+Produces a binary OpenPGP signature inside the encrypted message. It is not
+a detached signature attached alongside ciphertext. The signing certificate
+must match `sender_fingerprint`. Signing options are the same as detached
+signing; validation and algorithm negotiation are repeated at execution.
+
+`dm_pgp_inspect_keys` additionally reports the primary algorithm/version and
+public subkey metadata, including outbound usability. Usability does not
+imply the app trusts that identity. It is false when primary policy or
+subkey validation fails.
+
+## Swift call pattern
+
+Use the existing C module, not a second crypto wrapper or a new SwiftPM
+binary dependency. `Package.swift` continues to reference the last published
+binary until the normal Release workflow publishes the updated framework.
+Build the local XCFramework to test these new symbols before that release.
+
+```swift
+import Foundation
+import DreaMailRPGP
+
+// Run on a background worker. Keep each input alive across the C call.
+func generateKey(userID: String, passphrase: Data, now: Int64) throws {
+    let options = try JSONSerialization.data(withJSONObject: ["user_id": userID])
+    try options.withUnsafeBytes { opt in
+        try passphrase.withUnsafeBytes { pw in
+            let result = dm_pgp_generate_key(
+                DMInput(ptr: opt.bindMemory(to: UInt8.self).baseAddress, len: opt.count),
+                DMInput(ptr: pw.bindMemory(to: UInt8.self).baseAddress, len: pw.count), now)
+            defer { dm_pgp_free_key_material(result) }
+            // Decode result.json, require ok == true, then copy and securely
+            // persist public_key, secret_key and revocation before returning.
+            // Do not log result buffers or convert passphrases to String.
+        }
+    }
+}
+```
+
+This is an integration pattern, not a persistence implementation. Cancellation
+of a Swift task does not stop an in-flight synchronous Rust call: finish and
+free/discard its result. Keychain storage, typed Swift errors and composing UI
+belong in the DreaMail app repository.
+
+## Verification and release
+
+`cargo test --locked --offline` runs existing receiver regressions plus
+`tests/outbound.rs`: both generation profiles, protection/revocation/expiry,
+signing and alteration detection, multi-recipient encryption including self,
+authenticated negotiation, errors/limits and every new ABI entry point.
+Tests generate their keys at runtime. No fixtures containing key material
+are committed. GnuPG 2.4 is still required by the pre-existing interop suite.
+
+Use `scripts/build-xcframework.sh` for both Apple architectures. The symbol
+check includes all new functions. Release only through the existing workflow;
+update the package version/checksum only after that workflow publishes them.
+The CI also runs bidirectional, independent OpenPGP.js 6.3.3 checks for both
+profiles (`scripts/interop` has a test-only npm lockfile). To run manually:
+
+```sh
+npm ci --ignore-scripts --prefix scripts/interop
+# Choose a private scratch directory outside the repository.
+(cd rust && cargo run --locked --offline --example outbound_interop -- export "$scratch" modern)
+node scripts/interop/check.mjs "$scratch"
+(cd rust && cargo run --locked --offline --example outbound_interop -- verify "$scratch" modern)
+# Repeat with nist_curves and a fresh scratch directory.
+```
+
+The example writes only dummy runtime keys to that explicitly chosen
+directory. Remove it after the check. The macOS job additionally compiles a
+Swift C-ABI smoke test for both architectures and runs it on arm64.
+Interactive client interoperability remains a separate release qualification;
+local roundtrips alone do not establish client compatibility.
