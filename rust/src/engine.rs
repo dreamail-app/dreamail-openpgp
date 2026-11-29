@@ -21,7 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature,
-    Edata, Esk, Message, PublicOrSecret, SignedPublicKey, SignedSecretKey, TheRing,
+    CompressedDataReader, Edata, Esk, Message, MessageReader, PublicOrSecret, SignedPublicKey,
+    SignedSecretKey, TheRing,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
@@ -472,9 +473,10 @@ impl<'a> Cert<'a> {
     /// verifying binding carries the sign flag, it has no verifying
     /// revocation, and that binding's expiry has not passed. The
     /// signature granting signing (newest self-signature, or binding) must
-    /// itself be current at `now`. A signing binding without a verifying
-    /// back-signature (the subkey's consent to this primary, RFC 9580
-    /// 5.2.1) does not tie the subkey to this certificate at all.
+    /// itself be in force at `now`. A subkey whose newest binding lacks the
+    /// sign flag or a verifying back-signature (the subkey's consent to this
+    /// primary, RFC 9580 5.2.1) is not tied to this certificate for signing
+    /// at all, so its signatures are never attributed to this certificate.
     fn candidates(&self, sig: &Signature, now: SystemTime) -> Vec<Candidate<'a>> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
@@ -509,8 +511,8 @@ impl<'a> Cert<'a> {
                 }
             }
             let Some(binding) = newest else { continue };
-            if binding.key_flags().sign()
-                && !binding.embedded_signature().is_some_and(|back| {
+            if !binding.key_flags().sign()
+                || !binding.embedded_signature().is_some_and(|back| {
                     self_hash_ok(back) && back.verify_primary_key_binding(&sub.key, primary).is_ok()
                 })
             {
@@ -521,7 +523,7 @@ impl<'a> Cert<'a> {
                 .map(|d| u64::from(d.as_secs()))
                 .filter(|d| *d != 0)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
-            let usable = binding.key_flags().sign() && !revoked && !expired
+            let usable = !revoked && !expired
                 && in_force(binding, now, CLOCK_SKEW_SECS);
             out.push(Candidate { key: SigningKey::Subkey(&sub.key), usable });
         }
@@ -567,6 +569,9 @@ fn check_signature(
         return SignatureResult::Unsupported;
     }
     let mut issuer_known = false;
+    // A Good result from any certificate wins, whatever their order: another
+    // certificate claiming the same key must not hide it.
+    let mut fallback = None;
     for cert in certs {
         let candidates = cert.candidates(sig, now);
         if candidates.is_empty() {
@@ -574,33 +579,42 @@ fn check_signature(
         }
         issuer_known = true;
         let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) else { continue };
-        if refused_algorithm(candidate.key.algorithm()) || cert.validity == Validity::Unsupported {
-            return SignatureResult::Unsupported;
+        let result = judge(sig, cert, &candidate, now);
+        if matches!(result, SignatureResult::Good { .. }) {
+            return result;
         }
-        let made = created(sig);
-        let now_s = now_secs(now);
-        if made == 0 || made < candidate.key.created() || made > now_s + CLOCK_SKEW_SECS {
-            return SignatureResult::Bad;
-        }
-        let signature_expired = sig
-            .signature_expiration_time()
-            .map(|d| u64::from(d.as_secs()))
-            .filter(|d| *d != 0)
-            .is_some_and(|d| now_s >= made + d);
-        let summary = cert.summary(false, now);
-        return match summary.validity {
-            Validity::Broken => SignatureResult::Bad,
-            Validity::Unsupported => SignatureResult::Unsupported,
-            Validity::Valid if candidate.usable && !signature_expired => {
-                SignatureResult::Good { signer: summary }
-            }
-            _ => SignatureResult::KeyNotValid { signer: summary },
-        };
+        fallback.get_or_insert(result);
     }
-    if issuer_known {
-        SignatureResult::Bad
-    } else {
-        SignatureResult::UnknownKey { key_id: issuer_label(sig) }
+    match fallback {
+        Some(result) => result,
+        None if issuer_known => SignatureResult::Bad,
+        None => SignatureResult::UnknownKey { key_id: issuer_label(sig) },
+    }
+}
+
+/// A signature whose maths verified under `candidate` of `cert`.
+fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: SystemTime) -> SignatureResult {
+    if refused_algorithm(candidate.key.algorithm()) || cert.validity == Validity::Unsupported {
+        return SignatureResult::Unsupported;
+    }
+    let made = created(sig);
+    let now_s = now_secs(now);
+    if made == 0 || made < candidate.key.created() || made > now_s + CLOCK_SKEW_SECS {
+        return SignatureResult::Bad;
+    }
+    let signature_expired = sig
+        .signature_expiration_time()
+        .map(|d| u64::from(d.as_secs()))
+        .filter(|d| *d != 0)
+        .is_some_and(|d| now_s >= made + d);
+    let summary = cert.summary(false, now);
+    match summary.validity {
+        Validity::Broken => SignatureResult::Bad,
+        Validity::Unsupported => SignatureResult::Unsupported,
+        Validity::Valid if candidate.usable && !signature_expired => {
+            SignatureResult::Good { signer: summary }
+        }
+        _ => SignatureResult::KeyNotValid { signer: summary },
     }
 }
 
@@ -727,14 +741,19 @@ pub fn decrypt(
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
     // Compressed, or signed-then-compressed, possibly nested a few times.
-    let tripped = Arc::new(AtomicBool::new(false));
-    decrypted = unpack(decrypted, &tripped, 4).map_err(|e| {
-        if tripped.load(Ordering::Relaxed) {
+    // rPGP reports failures seen while it parses our layers' trailing data
+    // only as "unexpected trailing bytes", so the layers note what they were.
+    let state = Arc::new(LayerState::default());
+    let layer_error = |e: &PgpError| {
+        if state.too_large.load(Ordering::Relaxed) {
             EngineError::TooLarge
+        } else if state.integrity.load(Ordering::Relaxed) {
+            EngineError::NotIntegrityProtected
         } else {
-            content_error(&e, addressed.gnupg_aead)
+            content_error(e, addressed.gnupg_aead)
         }
-    })?;
+    };
+    decrypted = unpack(decrypted, &state, 4).map_err(|e| layer_error(&e))?;
     // Before any plaintext is hashed: rPGP hashes it once per signature.
     if signature_count(&decrypted) > MAX_SIGNATURES {
         return Err(EngineError::Malformed);
@@ -747,7 +766,7 @@ pub fn decrypt(
     (&mut decrypted)
         .take(MAX_PLAINTEXT + 1)
         .read_to_end(&mut plaintext)
-        .map_err(|e| content_error(&e.into(), addressed.gnupg_aead))?;
+        .map_err(|e| layer_error(&e.into()))?;
     if plaintext.len() as u64 > MAX_PLAINTEXT {
         return Err(EngineError::TooLarge);
     }
@@ -781,7 +800,7 @@ const MAX_PRELUDE: u64 = 1024 * 1024;
 /// compression lets a small message expand into millions of them; so each
 /// decompressed layer is parsed from a reader that allows `MAX_PRELUDE`
 /// bytes until the layer's message is built, then the plaintext limit.
-fn unpack<'a>(message: Message<'a>, tripped: &Arc<AtomicBool>, depth: u8) -> pgp::errors::Result<Message<'a>> {
+fn unpack<'a>(message: Message<'a>, state: &Arc<LayerState>, depth: u8) -> pgp::errors::Result<Message<'a>> {
     match message {
         Message::Compressed { reader, .. } => {
             if depth == 0 {
@@ -790,16 +809,16 @@ fn unpack<'a>(message: Message<'a>, tripped: &Arc<AtomicBool>, depth: u8) -> pgp
             }
             let left = Arc::new(AtomicU64::new(MAX_PRELUDE));
             let source = Budget { inner: reader.decompress()?, left: left.clone(),
-                                  tripped: tripped.clone() };
+                                  state: state.clone(), finished: false };
             let inner = Message::from_bytes(BufReader::new(source))?;
             left.store(MAX_PLAINTEXT + MAX_PRELUDE, Ordering::Relaxed);
-            unpack(inner, tripped, depth - 1)
+            unpack(inner, state, depth - 1)
         }
         // Signed layers sit between compressed ones, so only those count
         // towards `depth`.
         Message::Signed { mut reader, is_nested } => {
             let inner = std::mem::replace(reader.get_mut(), placeholder()?);
-            *reader.get_mut() = unpack(inner, tripped, depth)?;
+            *reader.get_mut() = unpack(inner, state, depth)?;
             Ok(Message::Signed { reader, is_nested })
         }
         other => Ok(other),
@@ -812,28 +831,80 @@ fn placeholder() -> pgp::errors::Result<Message<'static>> {
     Message::from_bytes(Cursor::new(EMPTY_LITERAL))
 }
 
-/// A reader that fails once `left` bytes have been read, and says so.
+/// A decompressed layer that fails once `left` bytes have been read, and
+/// says so. At its end it finishes the enclosing stream as rPGP's own
+/// decompression does: the rest of the compressed packet is drained, then
+/// only padding-like packets may follow, read to the end of the enclosing
+/// data, so that the encrypted packet's final integrity check runs.
 #[derive(Debug)]
-struct Budget<R> {
-    inner: R,
+struct Budget<'a> {
+    inner: CompressedDataReader<MessageReader<'a>>,
     left: Arc<AtomicU64>,
-    tripped: Arc<AtomicBool>,
+    state: Arc<LayerState>,
+    finished: bool,
 }
 
-impl<R: Read> Read for Budget<R> {
+/// What made a decompressed layer fail, shared by all layers of a message.
+#[derive(Debug, Default)]
+struct LayerState {
+    too_large: AtomicBool,
+    integrity: AtomicBool,
+}
+
+impl Budget<'_> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        if std::mem::replace(&mut self.finished, true) {
+            return Ok(());
+        }
+        self.drain_enclosing().inspect_err(|e| {
+            let integrity = e.get_ref().is_some_and(|inner| {
+                inner.downcast_ref::<PgpError>().is_some_and(|p| matches!(cause(p), Cause::Mdc | Cause::Aead(_)))
+                    || inner.is::<pgp::crypto::aead::Error>()
+            });
+            if integrity {
+                self.state.integrity.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    fn drain_enclosing(&mut self) -> std::io::Result<()> {
+        let body = self.inner.get_mut();
+        std::io::copy(body, &mut std::io::sink())?;
+        let mut parser = pgp::packet::PacketParser::new(body.get_mut());
+        while let Some(packet) = parser.next_ref() {
+            let mut packet = packet.map_err(std::io::Error::other)?;
+            match packet.packet_header().tag() {
+                Tag::Padding | Tag::Marker | Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => {
+                    std::io::copy(&mut packet, &mut std::io::sink())?;
+                }
+                _ => return Err(std::io::Error::other("unexpected packet after compressed data")),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for Budget<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let left = self.left.load(Ordering::Relaxed);
-        if left == 0 && !buf.is_empty() {
+        if left == 0 {
             // Only fail if more data really follows.
             let mut probe = [0u8; 1];
             if self.inner.read(&mut probe)? == 0 {
+                self.finish()?;
                 return Ok(0);
             }
-            self.tripped.store(true, Ordering::Relaxed);
+            self.state.too_large.store(true, Ordering::Relaxed);
             return Err(std::io::Error::other("decompressed layer too large"));
         }
         let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            self.finish()?;
+        }
         self.left.fetch_sub(n as u64, Ordering::Relaxed);
         Ok(n)
     }

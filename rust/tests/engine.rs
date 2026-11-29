@@ -1263,3 +1263,84 @@ fn signed_and_compressed_layers_nest() {
     let out = engine::decrypt(&encrypted_to(&bob, &inner), &secret_armor(&bob), b"", b"", now()).unwrap();
     assert_eq!(out.plaintext.as_slice(), b"hello");
 }
+
+/// The same theft with a binding that does not claim signing: no back-signature
+/// is needed for it, but it must not attribute the signature either, nor hide
+/// Alice's own Good result, in either certificate order.
+#[test]
+fn a_subkey_bound_without_the_sign_flag_signs_for_nobody() {
+    let alice = make(Spec { signing_subkey: true, ..Default::default() });
+    let bob = generate("Bob <bob@example.net>", None);
+    let data = b"payload";
+    let sig = subkey_sig(&alice, data);
+    let alice_sub = alice.to_public_key().public_subkeys[1].clone();
+    let mut fake = bob.to_public_key();
+    let mut config = reissued(alice_sub.signatures[0].config().unwrap(), &bob);
+    for p in &mut config.hashed_subpackets {
+        if let SubpacketData::KeyFlags(flags) = &mut p.data {
+            flags.set_sign(false);
+            flags.set_encrypt_comms(true);
+        }
+    }
+    let binding = config
+        .sign_subkey_binding(&bob.primary_key, &fake.primary_key, &Password::empty(), &alice_sub.key)
+        .unwrap();
+    fake.public_subkeys.push(pgp::composed::SignedPublicSubKey::new(alice_sub.key.clone(), vec![binding]));
+    let fake = armor_public(&fake);
+    let alone = engine::verify_detached(data, &sig, &fake, now()).unwrap();
+    assert!(matches!(&alone[..], [SignatureResult::UnknownKey { .. }]), "{alone:?}");
+    for certs in [[fake.clone(), public_armor(&alice)].concat(), [public_armor(&alice), fake].concat()] {
+        let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+        assert!(matches!(&result[..], [SignatureResult::Good { signer }]
+            if signer.user_ids == ["Alice <alice@example.org>"]), "{result:?}");
+    }
+}
+
+/// PKESK v6 and the body of a SEIPD v2 packet over `inner`, to `to`.
+fn seipd_v2_to(to: &SignedSecretKey, inner: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use pgp::packet::{PacketTrait, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData};
+    use pgp::ser::Serialize;
+    let mut rng = thread_rng();
+    let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let public = to.to_public_key();
+    let mut esk = Vec::new();
+    PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key)
+        .unwrap()
+        .to_writer_with_header(&mut esk)
+        .unwrap();
+    let body = SymEncryptedProtectedData::encrypt_seipdv2(
+        &mut rng, SymmetricKeyAlgorithm::AES256, pgp::crypto::aead::AeadAlgorithm::Ocb,
+        pgp::crypto::aead::ChunkSize::default(), &key, inner)
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    (esk, body)
+}
+
+/// What follows the compressed packet inside the encrypted packet is still
+/// read to the end and authenticated, and only padding may follow.
+#[test]
+fn data_after_the_compressed_packet_is_still_checked() {
+    use pgp::packet::{LiteralData, PacketTrait};
+    let bob = generate("Bob <bob@example.net>", None);
+    let decrypt = |esk: &[u8], body: &[u8]| {
+        engine::decrypt(&[esk, &packet(18, body)].concat(), &secret_armor(&bob), b"", b"", now())
+            .map(|d| d.plaintext.to_vec())
+    };
+    let literal = |text: &[u8]| {
+        let mut out = Vec::new();
+        LiteralData::from_bytes("", text.to_vec().into()).unwrap().to_writer_with_header(&mut out).unwrap();
+        out
+    };
+    let compressed = packet(8, &[&[1u8][..], &stored_deflate(&literal(b"shown"))].concat());
+    let padded = [compressed.clone(), packet(21, &vec![0u8; 200_000])].concat();
+    let (esk, body) = seipd_v2_to(&bob, &padded);
+    assert_eq!(decrypt(&esk, &body).unwrap(), b"shown");
+    let mut flipped = body.clone();
+    let at = flipped.len() - 3000;
+    flipped[at] ^= 1;
+    assert_eq!(decrypt(&esk, &flipped), Err(EngineError::NotIntegrityProtected));
+    assert_eq!(decrypt(&esk, &body[..body.len() - 5000]), Err(EngineError::NotIntegrityProtected));
+    let (esk, body) = seipd_v2_to(&bob, &[compressed, literal(b"hidden")].concat());
+    assert_eq!(decrypt(&esk, &body), Err(EngineError::Malformed));
+}

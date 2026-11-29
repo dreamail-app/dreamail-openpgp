@@ -48,6 +48,12 @@ without compression, are bounded only by the 48 MiB input limit (about
 parser, or decrypting the session key outside rPGP, which this repository
 does not do.
 
+Review of these fixes, same day: a subkey bound without the sign flag is not
+tied to the certificate either, and a Good result from any certificate wins
+whatever their order; a self-signature or binding dated beyond the clock skew
+is skipped, not blocking; data after a compressed packet is again read to the
+end of the encrypted packet and authenticated, with only padding allowed.
+
 ## Original audit
 
 ## Audit status and scope
