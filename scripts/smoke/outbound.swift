@@ -23,7 +23,14 @@ defer { dm_pgp_free_key_material(key) }
 let keyMetadata = try metadata(key.json)
 precondition(keyMetadata["ok"] as? Bool == true)
 let publicKey = copied(key.public_key)
-let secretKey = copied(key.secret_key)
+let originalSecretKey = copied(key.secret_key)
+let reprotected = borrowed(originalSecretKey) { secret in
+    borrowed(passphrase) { pw in dm_pgp_reprotect_secret(secret, pw, pw, now) }
+}
+defer { dm_pgp_free(reprotected) }
+let reprotectionMetadata = try metadata(reprotected.json)
+precondition(reprotectionMetadata["ok"] as? Bool == true)
+let secretKey = copied(reprotected.data)
 let fingerprint = (keyMetadata["key"] as! [String: Any])["fingerprint"] as! String
 let encryptionOptions = try JSONSerialization.data(withJSONObject: ["recipient_fingerprints": [fingerprint], "sender_fingerprint": fingerprint])
 let data = Data("Swift C ABI round trip\r\n".utf8)

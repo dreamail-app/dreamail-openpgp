@@ -92,6 +92,57 @@ beyond ten years. Outbound timestamps must fit OpenPGP's 32-bit time range.
 Returns public/secret/revocation material and `key`, `profile`, `policy_version`
 in JSON. Persist the protected key and backup before enabling it for sending.
 
+### `dm_pgp_reprotect_secret(secret, old_passphrase, new_passphrase, now_unix)`
+
+Explicitly returns a protected copy of **one** imported secret key. The
+input is at most 1 MiB, with at most 32 secret components (primary plus
+secret subkeys). Multiple keys, mixed public/secret bundles and unsupported
+key versions are refused. The output is also limited to 1 MiB so it can be
+read back through the same APIs.
+
+Returns the same `keys` summary array as secret import, plus `policy_version`
+in JSON, and the protected secret key's armor in `data`. Free the result
+with `dm_pgp_free`. The function never stores or overwrites anything; the
+caller must validate and save the returned copy before replacing its original.
+On error it returns no key data, including if a later component fails to unlock.
+
+Every secret component is re-protected with fresh random salt/nonce using
+the existing generation policy: AES-256-GCM, Argon2id, 64 MiB, 3 passes,
+1 lane. The primary fingerprint, public packets, bindings, user IDs,
+expiry and revocations are preserved. Public-only subkeys remain public-only.
+Expired/revoked certificates can be re-protected for archival use; broken or
+unsupported certificates are refused. Re-protection does not change algorithms,
+key versions, certificate validity or outbound eligibility: legacy EdDSA/RSA
+keys still do not become outbound signing keys.
+
+The new passphrase must be nonempty; both passphrases are at most 1024 bytes.
+The old passphrase may be empty and is ignored for unprotected components.
+All encrypted components must unlock with that same old passphrase. The
+same passphrase may be supplied as both old and new to change protection only.
+
+Before any unlock, every secret component is checked. Input supports v4/v6
+unprotected secrets, integrity-protected CFB (S2K usage 254) with known rPGP
+ciphers and simple/salted/iterated S2K, and AES EAX/OCB/GCM AEAD (usage 253)
+with iterated S2K or Argon2id. For v6, only AES and non-weak hashes are accepted,
+and simple S2K is refused. Unknown/private S2K types, legacy CFB parameters and
+invalid IV/nonce sizes are refused. Parsed out-of-policy parameters return
+`policy_violation`; malformed encodings may fail parsing first. Classic iteration
+counts are bounded by their one-byte encoding (at most 65,011,712 bytes per
+hash round). Input Argon2id is limited to 1–3 passes, 1–4 lanes, 8 KiB–64 MiB
+and at least 8 KiB per lane. Out-of-budget input returns `policy_violation`
+without running its KDF. The component limit bounds the number of derivations.
+
+rPGP 0.21.1 normalizes usage 255 to the same CFB representation as usage 254.
+Its unlock then requires a SHA-1 checksum; genuine usage-255 keys with only
+a two-octet checksum fail rather than being migrated. Distinguishing those
+usage markers correctly requires the upstream parser fix; this operation
+does not bypass rPGP's checksum validation.
+
+An unlock/integrity failure reports `bad_passphrase`; no weaker fallback is
+attempted. Plain secret parameters stay local and use rPGP's zeroizing types.
+As with generation, run the synchronous operation on a background worker.
+Capabilities advertise `reprotect_secret` and `max_reprotect_components`.
+
 ### `dm_pgp_sign_detached(data, certs, secret, passphrase, options, now_unix)`
 
 ```json

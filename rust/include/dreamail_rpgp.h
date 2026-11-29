@@ -63,6 +63,10 @@ typedef struct {
 
 DMResult dm_pgp_capabilities(void);
 DMKeyMaterialResult dm_pgp_generate_key(DMInput options, DMInput passphrase, int64_t now_unix);
+// Explicit protected copy of one secret key; original/storage untouched.
+// Returns keys in JSON and protected armor in data; free with dm_pgp_free.
+DMResult dm_pgp_reprotect_secret(DMInput secret, DMInput old_passphrase,
+                                DMInput new_passphrase, int64_t now_unix);
 void dm_pgp_free_key_material(DMKeyMaterialResult result);
 DMResult dm_pgp_sign_detached(DMInput data, DMInput certs, DMInput secret,
                               DMInput passphrase, DMInput options, int64_t now_unix);

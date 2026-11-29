@@ -20,6 +20,7 @@ pub const DEFAULT_EXPIRY_SECS: u32 = 2 * 365 * 86_400;
 pub const MAX_KEY_INPUT: usize = 1024 * 1024;
 pub const MAX_OPTIONS: usize = 16 * 1024;
 pub const MAX_PASSPHRASE: usize = 1024;
+pub const MAX_REPROTECT_COMPONENTS: usize = 32;
 /// Largest payload `encrypt` and `sign_encrypt` accept: its armored message
 /// (about 4/3 larger, plus line breaks) stays within `MAX_INPUT`, so our own
 /// receiver reads it.
@@ -106,11 +107,11 @@ pub fn capabilities() -> serde_json::Value {
         "secret_key_protection": {"cipher":"aes256", "aead":"gcm", "s2k":"argon2id", "memory_kib":65536, "passes":3, "parallelism":1},
         "default_expiry_secs": DEFAULT_EXPIRY_SECS, "max_recipients": MAX_SESSION_KEYS,
         "max_key_input": MAX_KEY_INPUT, "max_payload": MAX_ENCRYPT_PAYLOAD,
-        "max_signed_payload": MAX_INPUT,
+        "max_signed_payload": MAX_INPUT, "max_reprotect_components": MAX_REPROTECT_COMPONENTS,
         "client_defaults": {"sign":false, "encrypt":false, "sign_when_encrypting":true,
             "encrypt_to_self":true, "attach_public_key":false, "publish_public_key":false,
             "format":"pgp_mime", "passphrase_cache_secs":300},
-        "operations": ["generate_key", "sign_detached", "plan_encryption", "encrypt", "sign_encrypt"]})
+        "operations": ["generate_key", "reprotect_secret", "sign_detached", "plan_encryption", "encrypt", "sign_encrypt"]})
 }
 
 pub fn options<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, EngineError> {
@@ -583,6 +584,133 @@ fn check_protection(params: &SecretParams) -> Result<(), EngineError> {
         _ => Err(EngineError::PolicyViolation),
     }
 }
+
+fn check_reprotection_input(version: KeyVersion, params: &SecretParams) -> Result<(), EngineError> {
+    if !matches!(version, KeyVersion::V4 | KeyVersion::V6) {
+        return Err(EngineError::PolicyViolation);
+    }
+    let SecretParams::Encrypted(encrypted) = params else {
+        return Ok(());
+    };
+    // shortcut: rPGP 0.21.1 normalizes usage 255 to Cfb, revisit after its parser fix.
+    let (cipher, s2k) = match encrypted.string_to_key_params() {
+        S2kParams::Cfb { sym_alg, s2k, iv }
+            if sym_alg.key_size() > 0
+                && iv.len() == sym_alg.block_size()
+                && !matches!(s2k, StringToKey::Argon2 { .. }) =>
+        {
+            (sym_alg, s2k)
+        }
+        S2kParams::Aead {
+            sym_alg,
+            aead_mode,
+            s2k,
+            nonce,
+        } if matches!(
+            aead_mode,
+            AeadAlgorithm::Eax | AeadAlgorithm::Ocb | AeadAlgorithm::Gcm
+        ) && matches!(
+            sym_alg,
+            SymmetricKeyAlgorithm::AES128
+                | SymmetricKeyAlgorithm::AES192
+                | SymmetricKeyAlgorithm::AES256
+        ) && nonce.len() == aead_mode.nonce_size()
+            && matches!(
+                s2k,
+                StringToKey::Argon2 { .. } | StringToKey::IteratedAndSalted { .. }
+            ) =>
+        {
+            (sym_alg, s2k)
+        }
+        _ => return Err(EngineError::PolicyViolation),
+    };
+    if version == KeyVersion::V6
+        && (!matches!(
+            cipher,
+            SymmetricKeyAlgorithm::AES128
+                | SymmetricKeyAlgorithm::AES192
+                | SymmetricKeyAlgorithm::AES256
+        ) || matches!(s2k, StringToKey::Simple { .. }))
+    {
+        return Err(EngineError::PolicyViolation);
+    }
+    match s2k {
+        StringToKey::Simple { hash_alg }
+        | StringToKey::Salted { hash_alg, .. }
+        | StringToKey::IteratedAndSalted { hash_alg, .. }
+            if hash_alg.new_hasher().is_ok()
+                && (version != KeyVersion::V6
+                    || !matches!(
+                        hash_alg,
+                        HashAlgorithm::Md5 | HashAlgorithm::Sha1 | HashAlgorithm::Ripemd160
+                    )) =>
+        {
+            Ok(())
+        }
+        StringToKey::Argon2 {
+            t: 1..=3,
+            p: p @ 1..=4,
+            m_enc: m @ 3..=16,
+            ..
+        } if (1u32 << *m) >= 8 * u32::from(*p) => Ok(()),
+        _ => Err(EngineError::PolicyViolation),
+    }
+}
+
+/// Returns a protected copy only; never changes the caller's key or storage.
+pub fn reprotect_secret(
+    secret: &[u8],
+    old_passphrase: &[u8],
+    new_passphrase: &[u8],
+    now: SystemTime,
+) -> Result<Import, EngineError> {
+    clock(now)?;
+    if old_passphrase.len() > MAX_PASSPHRASE {
+        return Err(EngineError::TooLarge);
+    }
+    let new_password = password(new_passphrase)?;
+    let old_password = Password::from(old_passphrase);
+    let mut key = secret_key(secret)?;
+    if key.secret_subkeys.len() >= MAX_REPROTECT_COMPONENTS {
+        return Err(EngineError::TooLarge);
+    }
+    check_reprotection_input(key.primary_key.version(), key.primary_key.secret_params())?;
+    for sub in &key.secret_subkeys {
+        check_reprotection_input(sub.key.version(), sub.key.secret_params())?;
+    }
+    let public = key.to_public_key();
+    if matches!(
+        Cert::new(&public).validity(now),
+        Validity::Broken | Validity::Unsupported
+    ) {
+        return Err(EngineError::PolicyViolation);
+    }
+    key.primary_key
+        .remove_password(&old_password)
+        .map_err(|_| EngineError::BadPassphrase)?;
+    key.primary_key
+        .set_password_with_s2k(&new_password, protection()?)
+        .map_err(|_| EngineError::Internal)?;
+    for sub in &mut key.secret_subkeys {
+        sub.key
+            .remove_password(&old_password)
+            .map_err(|_| EngineError::BadPassphrase)?;
+        sub.key
+            .set_password_with_s2k(&new_password, protection()?)
+            .map_err(|_| EngineError::Internal)?;
+    }
+    let armored = Zeroizing::new(
+        key.to_armored_bytes(ArmorOptions::default())
+            .map_err(|_| EngineError::Internal)?,
+    );
+    if armored.len() > MAX_KEY_INPUT {
+        return Err(EngineError::TooLarge);
+    }
+    Ok(Import {
+        keys: vec![Cert::new(&public).summary(Some(&key), now)],
+        armored,
+    })
+}
 /// The signing subkey, unlocked for this call. Its standing is judged on the
 /// sender's certificate as the app currently stores it (in `certs`), not on
 /// the copy inside the secret key: a revocation imported later must stop it.
@@ -987,6 +1115,48 @@ mod tests {
             .to_public_key()
             .to_armored_bytes(ArmorOptions::default())
             .unwrap()
+    }
+
+    #[test]
+    fn reprotection_input_bounds_are_checked_without_deriving_keys() {
+        let encrypted = |params| SecretParams::Encrypted(
+            EncryptedSecretParams::new(vec![0; 32].into(), params));
+        let argon = |t, p, m_enc| S2kParams::Aead {
+            sym_alg: SymmetricKeyAlgorithm::AES256, aead_mode: AeadAlgorithm::Gcm,
+            s2k: StringToKey::Argon2 { salt: [0; 16], t, p, m_enc }, nonce: vec![0; 12].into(),
+        };
+        for (t, p, m) in [(1, 1, 3), (3, 4, 5), (3, 4, 16)] {
+            assert_eq!(check_reprotection_input(KeyVersion::V6, &encrypted(argon(t, p, m))), Ok(()));
+        }
+        for (t, p, m) in [(0, 1, 16), (4, 1, 16), (3, 0, 16), (3, 5, 16),
+            (3, 1, 2), (3, 1, 17), (3, 1, 255), (3, 4, 3)] {
+            assert_eq!(check_reprotection_input(KeyVersion::V6, &encrypted(argon(t, p, m))),
+                Err(EngineError::PolicyViolation));
+        }
+        let classic = |hash_alg| S2kParams::Cfb {
+            sym_alg: SymmetricKeyAlgorithm::AES256,
+            s2k: StringToKey::IteratedAndSalted { hash_alg, salt: [0; 8], count: 255 },
+            iv: vec![0; 16].into(),
+        };
+        assert_eq!(check_reprotection_input(KeyVersion::V4, &encrypted(classic(HashAlgorithm::Sha1))), Ok(()));
+        assert_eq!(check_reprotection_input(KeyVersion::V6, &encrypted(classic(HashAlgorithm::Sha1))),
+            Err(EngineError::PolicyViolation));
+        assert_eq!(check_reprotection_input(KeyVersion::V6, &encrypted(classic(HashAlgorithm::Sha256))), Ok(()));
+        let mut bad_nonce = argon(3, 1, 16);
+        if let S2kParams::Aead { nonce, .. } = &mut bad_nonce { *nonce = vec![0; 11].into(); }
+        let mut bad_iv = classic(HashAlgorithm::Sha256);
+        if let S2kParams::Cfb { iv, .. } = &mut bad_iv { *iv = vec![0; 15].into(); }
+        let private_s2k = S2kParams::Cfb {
+            sym_alg: SymmetricKeyAlgorithm::AES256,
+            s2k: StringToKey::Reserved { unknown: vec![0; 4].into() }, iv: vec![0; 16].into(),
+        };
+        for params in [bad_nonce, bad_iv, private_s2k, S2kParams::LegacyCfb {
+            sym_alg: SymmetricKeyAlgorithm::AES256, iv: vec![0; 16].into(),
+        }] {
+            assert_eq!(check_reprotection_input(KeyVersion::V4, &encrypted(params)), Err(EngineError::PolicyViolation));
+        }
+        assert_eq!(check_reprotection_input(KeyVersion::V5, key().primary_key.secret_params()),
+            Err(EngineError::PolicyViolation));
     }
 
     #[test]

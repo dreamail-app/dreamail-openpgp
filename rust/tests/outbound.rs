@@ -78,6 +78,387 @@ fn public(bytes: &[u8]) -> SignedPublicKey {
 fn private(bytes: &[u8]) -> SignedSecretKey {
     SignedSecretKey::from_armor_single(bytes).unwrap().0
 }
+fn unprotected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
+    let mut secret = private(&key.secret_key);
+    secret
+        .primary_key
+        .remove_password(&Password::from(PW))
+        .unwrap();
+    for sub in &mut secret.secret_subkeys {
+        sub.key.remove_password(&Password::from(PW)).unwrap();
+    }
+    secret
+}
+fn cfb_protected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
+    let mut secret = unprotected(key);
+    secret
+        .primary_key
+        .set_password_with_s2k(
+            &Password::from(PW),
+            S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V4),
+        )
+        .unwrap();
+    for sub in &mut secret.secret_subkeys {
+        sub.key
+            .set_password_with_s2k(
+                &Password::from(PW),
+                S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V4),
+            )
+            .unwrap();
+    }
+    secret
+}
+
+#[test]
+fn reprotection_preserves_keys_and_enables_signing_for_both_profiles() {
+    use pgp::ser::Serialize;
+    let new_pw: &[u8] = b"new-test-only-passphrase";
+    for generated in [alice(), bob()] {
+        for (source, old_pw) in [
+            (unprotected(generated), b"".as_slice()),
+            (cfb_protected(generated), PW),
+        ] {
+            let public_bytes = source.to_public_key().to_bytes().unwrap();
+            let input = source.to_armored_bytes(ArmorOptions::default()).unwrap();
+            assert_eq!(
+                engine::inspect_keys(&input, now()).unwrap()[0].subkeys[0].signing_usability,
+                SigningUsability::NeedsReprotection
+            );
+            let result = reprotect_secret(&input, old_pw, new_pw, now()).unwrap();
+            assert_eq!(result.keys[0].fingerprint, generated.key.fingerprint);
+            assert_eq!(
+                result.keys[0].subkeys[0].signing_usability,
+                SigningUsability::Usable
+            );
+            assert_eq!(
+                engine::import_secret(&result.armored, now()).unwrap().keys,
+                result.keys
+            );
+            let mut key = private(&result.armored);
+            assert_eq!(key.to_public_key().to_bytes().unwrap(), public_bytes);
+            for params in std::iter::once(key.primary_key.secret_params())
+                .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()))
+            {
+                let SecretParams::Encrypted(e) = params else {
+                    panic!("unprotected output")
+                };
+                assert!(matches!(
+                    e.string_to_key_params(),
+                    S2kParams::Aead {
+                        sym_alg: SymmetricKeyAlgorithm::AES256,
+                        aead_mode: AeadAlgorithm::Gcm,
+                        s2k: StringToKey::Argon2 {
+                            t: 3,
+                            p: 1,
+                            m_enc: 16,
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
+            key.primary_key
+                .remove_password(&Password::from(new_pw))
+                .unwrap();
+            for sub in &mut key.secret_subkeys {
+                sub.key.remove_password(&Password::from(new_pw)).unwrap();
+            }
+            let signature = sign_detached(
+                b"reprotected",
+                &generated.public_key,
+                &result.armored,
+                new_pw,
+                &SigningOptions::default(),
+                now(),
+            )
+            .unwrap();
+            assert!(matches!(
+                engine::verify_detached(b"reprotected", &signature, &generated.public_key, now())
+                    .unwrap()
+                    .as_slice(),
+                [SignatureResult::Good { .. }]
+            ));
+            let options = EncryptionOptions {
+                schema_version: 1,
+                recipient_fingerprints: vec![generated.key.fingerprint.clone()],
+                sender_fingerprint: generated.key.fingerprint.clone(),
+                encryption_keys: Default::default(),
+            };
+            let (_, encrypted) =
+                encrypt(b"still decrypts", &generated.public_key, &options, now()).unwrap();
+            assert_eq!(
+                engine::decrypt(
+                    &encrypted,
+                    &result.armored,
+                    new_pw,
+                    &generated.public_key,
+                    now()
+                )
+                .unwrap()
+                .plaintext
+                .as_slice(),
+                b"still decrypts"
+            );
+        }
+    }
+}
+
+#[test]
+fn reprotection_upgrades_bounded_argon_with_an_empty_old_passphrase() {
+    let mut source = unprotected(alice());
+    let weak = S2kParams::Aead {
+        sym_alg: SymmetricKeyAlgorithm::AES128, aead_mode: AeadAlgorithm::Ocb,
+        s2k: StringToKey::Argon2 { salt: [0; 16], t: 1, p: 1, m_enc: 3 },
+        nonce: vec![0; 15].into(),
+    };
+    source.primary_key.set_password_with_s2k(&Password::empty(), weak.clone()).unwrap();
+    for sub in &mut source.secret_subkeys {
+        sub.key.set_password_with_s2k(&Password::empty(), weak.clone()).unwrap();
+    }
+    let encoded = source.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let result = reprotect_secret(&encoded, b"", PW, now()).unwrap();
+    assert_eq!(result.keys[0], alice().key);
+    assert!(sign_detached(b"upgraded", &alice().public_key, &result.armored, PW,
+        &SigningOptions::default(), now()).is_ok());
+}
+
+#[test]
+fn reprotection_preserves_legacy_v4_and_revocation_without_relaxing_policy() {
+    use pgp::{
+        composed::{KeyType, SecretKeyParamsBuilder},
+        ser::Serialize,
+    };
+    let mut legacy = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Legacy <legacy@example.org>".into())
+        .passphrase(Some(String::from_utf8(PW.to_vec()).unwrap()))
+        .build()
+        .unwrap()
+        .generate(rand::thread_rng())
+        .unwrap();
+    legacy
+        .primary_key
+        .remove_password(&Password::from(PW))
+        .unwrap();
+    legacy
+        .primary_key
+        .set_password_with_s2k(
+            &Password::from(PW),
+            S2kParams::Cfb {
+                sym_alg: SymmetricKeyAlgorithm::CAST5,
+                s2k: StringToKey::IteratedAndSalted {
+                    hash_alg: HashAlgorithm::Sha256,
+                    salt: [0; 8],
+                    count: 96,
+                },
+                iv: vec![0; 8].into(),
+            },
+        )
+        .unwrap();
+    let input = legacy.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let result = reprotect_secret(&input, PW, PW, now()).unwrap();
+    let key = private(&result.armored);
+    assert_eq!(
+        key.to_public_key().to_bytes().unwrap(),
+        legacy.to_public_key().to_bytes().unwrap()
+    );
+    assert_eq!(result.keys[0].version, 4);
+    assert_eq!(
+        result.keys[0].fingerprint,
+        hex_fingerprint(&legacy.primary_key)
+    );
+    let public = legacy
+        .to_public_key()
+        .to_armored_bytes(ArmorOptions::default())
+        .unwrap();
+    assert_eq!(
+        sign_detached(
+            b"legacy",
+            &public,
+            &result.armored,
+            PW,
+            &SigningOptions::default(),
+            now()
+        )
+        .err(),
+        Some(EngineError::PolicyViolation)
+    );
+
+    let mut revoked = private(&alice().secret_key);
+    revoked.details = SignedPublicKey::from_armor_single(alice().revocation.as_slice())
+        .unwrap()
+        .0
+        .details;
+    let input = revoked.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let result = reprotect_secret(&input, PW, PW, now()).unwrap();
+    assert_eq!(result.keys[0].validity, Validity::Revoked);
+    assert_eq!(
+        private(&result.armored).to_public_key().to_bytes().unwrap(),
+        revoked.to_public_key().to_bytes().unwrap()
+    );
+}
+
+#[test]
+fn reprotection_checks_every_component_before_unlock_and_returns_no_partial_key() {
+    use pgp::types::EncryptedSecretParams;
+    let mut key = private(&alice().secret_key);
+    let sub = &mut key.secret_subkeys[1].key;
+    *sub = pgp::packet::SecretSubkey::new(
+        sub.public_key().clone(),
+        SecretParams::Encrypted(EncryptedSecretParams::new(
+            vec![0; 32].into(),
+            S2kParams::Aead {
+                sym_alg: SymmetricKeyAlgorithm::AES256,
+                aead_mode: AeadAlgorithm::Gcm,
+                s2k: StringToKey::Argon2 {
+                    salt: [0; 16],
+                    t: 4,
+                    p: 1,
+                    m_enc: 16,
+                },
+                nonce: vec![0; 12].into(),
+            },
+        )),
+    )
+    .unwrap();
+    let invalid = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert_eq!(
+        reprotect_secret(&invalid, b"wrong", PW, now()).err(),
+        Some(EngineError::PolicyViolation)
+    );
+
+    let mut mixed = private(&alice().secret_key);
+    mixed.secret_subkeys[1]
+        .key
+        .remove_password(&Password::from(PW))
+        .unwrap();
+    mixed.secret_subkeys[1]
+        .key
+        .set_password_with_s2k(
+            &Password::from("different"),
+            S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V6),
+        )
+        .unwrap();
+    let mixed = mixed.to_armored_bytes(ArmorOptions::default()).unwrap();
+    unsafe {
+        let result = dm_pgp_reprotect_secret(input(&mixed), input(PW), input(PW), 1_800_000_000);
+        assert_eq!(ffi_json(&result.json)["error"], "bad_passphrase");
+        assert_eq!(result.data.len, 0);
+        dm_pgp_free(result);
+    }
+    private(&mixed)
+        .primary_key
+        .remove_password(&Password::from(PW))
+        .unwrap();
+}
+
+#[test]
+fn reprotection_abi_and_limits_are_fail_closed() {
+    assert_eq!(
+        reprotect_secret(&alice().secret_key, PW, b"", now()).err(),
+        Some(EngineError::PassphraseRequired)
+    );
+    for (old, new) in [
+        (vec![0; MAX_PASSPHRASE + 1], PW.to_vec()),
+        (PW.to_vec(), vec![0; MAX_PASSPHRASE + 1]),
+    ] {
+        assert_eq!(
+            reprotect_secret(&alice().secret_key, &old, &new, now()).err(),
+            Some(EngineError::TooLarge)
+        );
+    }
+    assert_eq!(
+        reprotect_secret(&alice().public_key, PW, PW, now()).err(),
+        Some(EngineError::NoSecretKey)
+    );
+    let multiple = [alice().secret_key.as_slice(), bob().secret_key.as_slice()].concat();
+    assert_eq!(
+        reprotect_secret(&multiple, PW, PW, now()).err(),
+        Some(EngineError::NoSecretKey)
+    );
+    let mut many = private(&alice().secret_key);
+    many.secret_subkeys = vec![many.secret_subkeys[0].clone(); MAX_REPROTECT_COMPONENTS];
+    let many = many.to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert_eq!(
+        reprotect_secret(&many, b"wrong", PW, now()).err(),
+        Some(EngineError::TooLarge)
+    );
+    unsafe {
+        for (secret, old, new, time, error) in [
+            (
+                input(&alice().secret_key),
+                input(b"wrong"),
+                input(PW),
+                1_800_000_000,
+                "bad_passphrase",
+            ),
+            (
+                input(&alice().secret_key),
+                input(PW),
+                input(b""),
+                1_800_000_000,
+                "passphrase_required",
+            ),
+            (
+                input(b"garbage"),
+                input(PW),
+                input(PW),
+                1_800_000_000,
+                "malformed",
+            ),
+            (
+                input(&alice().secret_key),
+                input(PW),
+                input(PW),
+                0,
+                "internal",
+            ),
+            (
+                DMInput {
+                    ptr: ptr::null(),
+                    len: 1,
+                },
+                input(PW),
+                input(PW),
+                1_800_000_000,
+                "invalid_options",
+            ),
+            (
+                DMInput {
+                    ptr: ptr::null(),
+                    len: MAX_KEY_INPUT + 1,
+                },
+                input(PW),
+                input(PW),
+                1_800_000_000,
+                "too_large",
+            ),
+        ] {
+            let result = dm_pgp_reprotect_secret(secret, old, new, time);
+            assert_eq!(ffi_json(&result.json)["error"], error);
+            assert_eq!(result.data.len, 0);
+            dm_pgp_free(result);
+        }
+        let plain = unprotected(alice())
+            .to_armored_bytes(ArmorOptions::default())
+            .unwrap();
+        let result = dm_pgp_reprotect_secret(input(&plain), input(b""), input(PW), 1_800_000_000);
+        assert_eq!(
+            ffi_json(&result.json)["keys"][0]["subkeys"][0]["signing_usability"],
+            "usable"
+        );
+        let bytes = std::slice::from_raw_parts(result.data.ptr, result.data.len);
+        assert_eq!(engine::inspect_keys(bytes, now()).unwrap()[0], alice().key);
+        dm_pgp_free(result);
+    }
+    assert!(capabilities()["operations"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("reprotect_secret")));
+}
+
 fn metadata(cert: &mut SignedPublicKey, change: impl FnOnce(&mut pgp::packet::SignatureConfig)) {
     let mut config = cert.details.direct_signatures[0].config().unwrap().clone();
     change(&mut config);
