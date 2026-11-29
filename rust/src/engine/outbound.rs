@@ -455,7 +455,7 @@ fn allowed_encryption(key: &impl KeyDetails) -> bool {
     }
 }
 fn binding<'a>(
-    cert: &SignedPublicKey,
+    cert: &'a SignedPublicKey,
     sub: &'a pgp::composed::SignedPublicSubKey,
     now: SystemTime,
     signing: bool,
@@ -464,9 +464,13 @@ fn binding<'a>(
     if secs(sub.key.created_at()) > now_secs(now) {
         return Err(EngineError::PolicyViolation);
     }
-    let verified: Vec<&Signature> = sub
-        .signatures
+    // Every listing of this subkey counts: a revocation in any applies.
+    let fingerprint = sub.key.fingerprint();
+    let verified: Vec<&Signature> = cert
+        .public_subkeys
         .iter()
+        .filter(|o| o.key.fingerprint() == fingerprint)
+        .flat_map(|o| &o.signatures)
         .filter(|s| s.verify_subkey_binding(primary, &sub.key).is_ok())
         .collect();
     if verified
@@ -605,6 +609,11 @@ fn signer(
         return Err(EngineError::InvalidOptions);
     }
     cert_metadata(&public, now)?;
+    // A revocation kept only in the secret key's own copy applies as well.
+    let own = key.to_public_key();
+    if cert_metadata(&own, now) == Err(EngineError::KeyRevoked) {
+        return Err(EngineError::KeyRevoked);
+    }
     let index = select(
         &public,
         options.signing_key_fingerprint.as_deref(),
@@ -612,6 +621,11 @@ fn signer(
         true,
     )?;
     let fingerprint = fp(&public.public_subkeys[index].key);
+    if own.public_subkeys.iter().any(|o| {
+        fp(&o.key) == fingerprint && binding(&own, o, now, true) == Err(EngineError::KeyRevoked)
+    }) {
+        return Err(EngineError::KeyRevoked);
+    }
     let sub = &key
         .secret_subkeys
         .iter()

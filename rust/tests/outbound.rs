@@ -900,6 +900,24 @@ fn signing_follows_the_senders_current_certificate() {
     assert_eq!(sign(&alice().revocation), Err(EngineError::KeyRevoked));
     let revoked = [alice().revocation.as_slice(), bob().public_key.as_slice()].concat();
     assert_eq!(sign(&revoked), Err(EngineError::KeyRevoked));
+    // A revocation kept only in the secret key's own copy applies too.
+    let mut key = private(&alice().secret_key);
+    key.details
+        .revocation_signatures
+        .extend(public(&alice().revocation).details.revocation_signatures);
+    let revoked_secret = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert_eq!(
+        sign_detached(
+            b"data",
+            &alice().public_key,
+            &revoked_secret,
+            PW,
+            &SigningOptions::default(),
+            now()
+        )
+        .map(|_| ()),
+        Err(EngineError::KeyRevoked)
+    );
     // The sender's own certificate is required, once.
     assert_eq!(sign(&bob().public_key), Err(EngineError::InvalidOptions));
     assert_eq!(sign(b""), Err(EngineError::InvalidOptions));

@@ -403,8 +403,15 @@ fn signing_subkey_good_revoked_and_expired() {
         .sign_subkey_binding(&alice.primary_key, &revoked.primary_key, &Password::empty(),
                              &revoked.public_subkeys[1].key)
         .unwrap();
-    revoked.public_subkeys[1].signatures.push(revocation);
+    revoked.public_subkeys[1].signatures.push(revocation.clone());
     let result = engine::verify_detached(data, &sig, &armor_public(&revoked), now()).unwrap();
+    assert!(key_not_valid(&result), "{result:?}");
+    // The same subkey listed twice, revoked only in the second listing.
+    let mut listed_twice = alice.to_public_key();
+    let mut second = listed_twice.public_subkeys[1].clone();
+    second.signatures.push(revocation);
+    listed_twice.public_subkeys.push(second);
+    let result = engine::verify_detached(data, &sig, &armor_public(&listed_twice), now()).unwrap();
     assert!(key_not_valid(&result), "{result:?}");
 
     // Expired subkey: a newer binding with an expiry.

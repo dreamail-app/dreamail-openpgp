@@ -497,7 +497,11 @@ impl<'a> Cert<'a> {
             }
             let mut newest: Option<&Signature> = None;
             let mut revoked = false;
-            for s in &sub.signatures {
+            // The same subkey may be listed more than once: all its
+            // signatures count, so a revocation in any listing applies.
+            let fingerprint = sub.key.fingerprint();
+            let listings = self.cert.public_subkeys.iter().filter(|o| o.key.fingerprint() == fingerprint);
+            for s in listings.flat_map(|o| &o.signatures) {
                 if !self_hash_ok(s) || s.verify_subkey_binding(primary, &sub.key).is_err() {
                     continue;
                 }
