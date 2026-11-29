@@ -118,6 +118,33 @@ pub unsafe extern "C" fn dm_pgp_reprotect_secret(
 }
 
 /// # Safety
+/// Every nonempty input must point to readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn dm_pgp_merge_certificates(
+    stored: DMInput,
+    update: DMInput,
+    now_unix: i64,
+) -> DMResult {
+    with_clock(now_unix, |now| {
+        let run = || {
+            engine::certificates::merge_certificates(
+                input(stored, engine::outbound::MAX_KEY_INPUT)?,
+                input(update, engine::outbound::MAX_KEY_INPUT)?,
+                now,
+            )
+        };
+        match run() {
+            Ok(import) => ok(
+                json!({"ok":true, "keys":import.keys,
+                "policy_version":engine::outbound::POLICY_VERSION}),
+                import.armored.to_vec(),
+            ),
+            Err(e) => err(e),
+        }
+    })
+}
+
+/// # Safety
 /// The result must be an unmodified value returned by dm_pgp_generate_key,
 /// and must not have been freed before.
 #[no_mangle]

@@ -22,7 +22,12 @@ let key = borrowed(options) { opts in
 defer { dm_pgp_free_key_material(key) }
 let keyMetadata = try metadata(key.json)
 precondition(keyMetadata["ok"] as? Bool == true)
-let publicKey = copied(key.public_key)
+let originalPublicKey = copied(key.public_key)
+let merged = borrowed(originalPublicKey) { cert in dm_pgp_merge_certificates(cert, cert, now) }
+defer { dm_pgp_free(merged) }
+let mergeMetadata = try metadata(merged.json)
+precondition(mergeMetadata["ok"] as? Bool == true)
+let publicKey = copied(merged.data)
 let originalSecretKey = copied(key.secret_key)
 let reprotected = borrowed(originalSecretKey) { secret in
     borrowed(passphrase) { pw in dm_pgp_reprotect_secret(secret, pw, pw, now) }

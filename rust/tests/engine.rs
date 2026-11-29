@@ -312,7 +312,7 @@ fn a_revoked_key_signs_nothing_valid() {
     assert!(matches!(&out.signatures[..], [SignatureResult::Bad]), "{:?}", out.signatures);
 }
 
-/// Expiry comes from the newest self-signature of each bound user ID.
+/// Expiry comes from the newest applicable self-signature.
 #[test]
 fn an_expired_key_signs_nothing_valid() {
     let alice = generate("Alice <alice@example.org>", None);
@@ -1524,4 +1524,33 @@ fn verification_attempts_per_signature_are_capped() {
     let last = [others, public_armor(&alice)].concat();
     assert!(matches!(&engine::verify_detached(data, &sig, &last, now()).unwrap()[..],
                      [SignatureResult::Bad]));
+}
+
+#[test]
+fn certificate_merge_renews_v4_expiry_and_preserves_third_party_certifications() {
+    let alice = make(Spec { more_uids: &["Other <other@example.org>"], ..Default::default() });
+    let bob = generate("Bob <bob@example.org>", None);
+    let mut old = alice.to_public_key();
+    for user in &mut old.details.users {
+        user.signatures = vec![retimed(user.signatures[0].config().unwrap(), ts(0),
+            vec![SubpacketData::KeyExpirationTime(days(1))])
+            .sign_certification(&alice.primary_key, &old.primary_key, &Password::empty(), Tag::UserId, &user.id).unwrap()];
+    }
+    let third_party = old.details.users[0].id.clone()
+        .sign_third_party(thread_rng(), &bob.primary_key, &Password::empty(), &alice.primary_key, SignatureType::CertGeneric).unwrap();
+    old.details.users[0].signatures.extend(third_party.signatures);
+    let mut update = old.clone();
+    update.details.users.truncate(1);
+    let user = &mut update.details.users[0];
+    user.signatures = vec![retimed(user.signatures[0].config().unwrap(), ts(1),
+        vec![SubpacketData::KeyExpirationTime(days(4))])
+        .sign_certification(&alice.primary_key, &old.primary_key, &Password::empty(), Tag::UserId, &user.id).unwrap()];
+    let merged = engine::certificates::merge_certificates(&armor_public(&old), &armor_public(&update), later(2)).unwrap();
+    assert_eq!(merged.keys[0].validity, Validity::Valid);
+    assert_eq!(merged.keys[0].user_ids.len(), 2);
+    let (public, secret) = engine::read_keys(&merged.armored).unwrap();
+    assert!(secret.is_empty());
+    assert_eq!(public[0].details.users.iter().map(|u| u.signatures.len()).sum::<usize>(), 4);
+    let signed = detached(&alice, "", b"payload");
+    assert!(good_signer(&engine::verify_detached(b"payload", &signed, &merged.armored, later(2)).unwrap()));
 }

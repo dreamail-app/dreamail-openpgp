@@ -13,6 +13,7 @@
 //! packet details at debug level.
 
 pub mod outbound;
+pub mod certificates;
 
 use std::io::{BufReader, Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -396,7 +397,6 @@ struct Cert<'a> {
     /// Bound user IDs and whether each is revoked by its owner.
     users: Vec<(&'a pgp::types::SignedUser, bool)>,
     validity: Validity,
-    expires: Option<u64>,
     /// Every verified self-signature of a bound, unrevoked user ID, and
     /// every direct-key signature: the newest one in force at the time of a
     /// check says whether the primary key may sign data.
@@ -415,23 +415,23 @@ impl<'a> Cert<'a> {
     /// - a user ID revoked by its owner is not listed;
     /// - any key revocation that verifies against the primary key means
     ///   `Revoked`, whatever its issuer subpacket or reason;
-    /// - expiry: the earliest among the newest self-signature of each bound
-    ///   user ID and the newest direct-key signature, judged at `now`;
+    /// - expiry: the latest self-signature in force (direct-key for v6),
+    ///   with equal-time conflicts resolved toward the earliest expiry;
     /// - Ed448/X448 primary keys are `Unsupported`.
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
-                              expires: None, grants: Vec::new(),
+                              grants: Vec::new(),
                               fingerprint: cert.primary_key.fingerprint(), sound_copy: false };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
         }
         let primary = &cert.primary_key;
-        let mut newest: Vec<&Signature> = Vec::new();
         for user in &cert.details.users {
             let mut certifications: Vec<&Signature> = Vec::new();
             let mut revoked = false;
-            for sig in user.signatures.iter().filter(|s| issued_by(s, primary)) {
+            for sig in user.signatures.iter().filter(|s| issued_by(s, primary)
+                || s.verify_certification(primary, Tag::UserId, &user.id).is_ok()) {
                 if !self_hash_ok(sig)
                     || sig.verify_certification(primary, Tag::UserId, &user.id).is_err()
                 {
@@ -443,10 +443,9 @@ impl<'a> Cert<'a> {
                     certifications.push(sig);
                 }
             }
-            if let Some(binding) = certifications.iter().copied().max_by_key(|s| created(s)) {
+            if !certifications.is_empty() {
                 this.users.push((user, revoked));
                 if !revoked {
-                    newest.push(binding);
                     this.grants.extend(certifications);
                 }
             }
@@ -454,26 +453,13 @@ impl<'a> Cert<'a> {
         if this.users.is_empty() {
             return this;
         }
-        let mut newest_direct: Option<&Signature> = None;
-        for sig in cert.details.direct_signatures.iter().filter(|s| issued_by(s, primary)) {
+        for sig in cert.details.direct_signatures.iter().filter(|s| issued_by(s, primary)
+            || s.verify_key(primary).is_ok()) {
             if !self_hash_ok(sig) || sig.verify_key(primary).is_err() {
                 return this;
             }
             this.grants.push(sig);
-            if newest_direct.is_none_or(|d| created(sig) > created(d)) {
-                newest_direct = Some(sig);
-            }
         }
-        newest.extend(newest_direct);
-
-        let key_created = secs(primary.created_at());
-        this.expires = newest
-            .iter()
-            .filter_map(|s| s.key_expiration_time())
-            .map(|d| u64::from(d.as_secs()))
-            .filter(|d| *d != 0)
-            .map(|d| key_created + d)
-            .min();
         // Every revocation is tried against the primary key, whatever issuer
         // it names (an issuer subpacket is not authenticated).
         let revoked = cert.details.revocation_signatures.iter()
@@ -482,8 +468,22 @@ impl<'a> Cert<'a> {
         this
     }
 
+    fn expiration(&self, now: SystemTime) -> Option<u64> {
+        let grants = self.grants.iter().copied().filter(|s| {
+            created(s) <= now_secs(now)
+                && (self.cert.primary_key.version() != pgp::types::KeyVersion::V6
+                    || s.typ() == Some(SignatureType::Key))
+        });
+        let newest = grants.clone().map(created).max()?;
+        grants.filter(|s| created(s) == newest)
+            .filter_map(|s| s.key_expiration_time())
+            .filter(|d| d.as_secs() != 0)
+            .map(|d| secs(self.cert.primary_key.created_at()) + u64::from(d.as_secs()))
+            .min()
+    }
+
     fn validity(&self, now: SystemTime) -> Validity {
-        match (self.validity, self.expires) {
+        match (self.validity, self.expiration(now)) {
             (Validity::Valid, Some(at)) if now_secs(now) >= at => Validity::Expired,
             (v, _) => v,
         }
@@ -501,7 +501,7 @@ impl<'a> Cert<'a> {
                 .collect(),
             has_secret: secret.is_some(),
             created: secs(self.cert.primary_key.created_at()),
-            expires: self.expires,
+            expires: self.expiration(now),
             validity: self.validity(now),
         }
     }
