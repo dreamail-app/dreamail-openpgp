@@ -491,17 +491,22 @@ impl<'a> Cert<'a> {
                 .is_some_and(|g| g.key_flags().sign() && in_force(g, now, CLOCK_SKEW_SECS));
             out.push(Candidate { key: SigningKey::Primary(primary), usable });
         }
-        for sub in &self.cert.public_subkeys {
-            if !issued_by(sig, &sub.key) {
+        // The same subkey may be listed more than once: it is judged once, on
+        // the signatures of all its listings, so a revocation in any applies.
+        let matching: Vec<_> = self.cert.public_subkeys.iter()
+            .filter(|sub| issued_by(sig, &sub.key))
+            .map(|sub| (sub, sub.key.fingerprint()))
+            .collect();
+        let mut seen = Vec::new();
+        for (index, (sub, fingerprint)) in matching.iter().enumerate() {
+            if seen.contains(&fingerprint) {
                 continue;
             }
+            seen.push(fingerprint);
             let mut newest: Option<&Signature> = None;
             let mut revoked = false;
-            // The same subkey may be listed more than once: all its
-            // signatures count, so a revocation in any listing applies.
-            let fingerprint = sub.key.fingerprint();
-            let listings = self.cert.public_subkeys.iter().filter(|o| o.key.fingerprint() == fingerprint);
-            for s in listings.flat_map(|o| &o.signatures) {
+            let listings = matching[index..].iter().filter(|(_, f)| f == fingerprint);
+            for s in listings.flat_map(|(o, _)| &o.signatures) {
                 if !self_hash_ok(s) || s.verify_subkey_binding(primary, &sub.key).is_err() {
                     continue;
                 }
@@ -572,27 +577,25 @@ fn check_signature(
     if !data_hash_ok(sig) {
         return SignatureResult::Unsupported;
     }
+    // The first certificate holding a verifying candidate decides. Another
+    // primary cannot claim a signing subkey (that takes the subkey's own
+    // back-signature), so only copies of the signer's own certificate can
+    // compete, and the caller's order (its current copy first) decides.
     let mut issuer_known = false;
-    // A Good result from any certificate wins, whatever their order: another
-    // certificate claiming the same key must not hide it.
-    let mut fallback = None;
     for cert in certs {
         let candidates = cert.candidates(sig, now);
         if candidates.is_empty() {
             continue;
         }
         issuer_known = true;
-        let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) else { continue };
-        let result = judge(sig, cert, &candidate, now);
-        if matches!(result, SignatureResult::Good { .. }) {
-            return result;
+        if let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) {
+            return judge(sig, cert, &candidate, now);
         }
-        fallback.get_or_insert(result);
     }
-    match fallback {
-        Some(result) => result,
-        None if issuer_known => SignatureResult::Bad,
-        None => SignatureResult::UnknownKey { key_id: issuer_label(sig) },
+    if issuer_known {
+        SignatureResult::Bad
+    } else {
+        SignatureResult::UnknownKey { key_id: issuer_label(sig) }
     }
 }
 
@@ -638,29 +641,9 @@ fn capped<T: PartialEq>(items: Vec<T>) -> Result<Vec<T>, EngineError> {
 
 fn parse_certs(certs: &[u8]) -> Result<Vec<SignedPublicKey>, EngineError> {
     let (public, secret) = read_keys(certs)?;
-    Ok(unique(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect()))
+    Ok(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect())
 }
 
-/// One copy per primary key, so that a stale copy (say, the public half of
-/// a secret key) cannot report Good for a key another copy revokes: the
-/// first copy is kept unless a later one is revoked.
-fn unique(certs: Vec<SignedPublicKey>) -> Vec<SignedPublicKey> {
-    let mut out: Vec<SignedPublicKey> = Vec::new();
-    for cert in certs {
-        let fingerprint = cert.primary_key.fingerprint();
-        match out.iter_mut().find(|c| c.primary_key.fingerprint() == fingerprint) {
-            None => out.push(cert),
-            Some(kept) => {
-                if Cert::new(&cert).validity == Validity::Revoked
-                    && Cert::new(kept).validity != Validity::Revoked
-                {
-                    *kept = cert;
-                }
-            }
-        }
-    }
-    out
-}
 
 /// A detached signature (`application/pgp-signature`) over `data`, which
 /// for PGP/MIME is the canonical (CRLF) signed part.
@@ -749,7 +732,6 @@ pub fn decrypt(
     }
     let mut public = parse_certs(certs)?;
     public.extend(secrets.iter().map(|k| k.to_public_key()));
-    let public = unique(public);
     let certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
 
     let source = BufReader::new(Cursor::new(message));
@@ -915,7 +897,7 @@ fn only_padding(source: impl std::io::BufRead) -> std::io::Result<()> {
             Tag::Padding | Tag::Marker | Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => {
                 std::io::copy(&mut packet, &mut std::io::sink())?;
             }
-            _ => return Err(std::io::Error::other("unexpected packet after compressed data")),
+            _ => return Err(std::io::Error::other("unexpected packet after the message data")),
         }
     }
     Ok(())

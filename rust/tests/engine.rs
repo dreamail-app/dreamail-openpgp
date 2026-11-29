@@ -260,14 +260,12 @@ fn a_revoked_key_signs_nothing_valid() {
     let result = engine::verify_detached(data, &detached(&alice, "", data), &armored, now()).unwrap();
     assert!(key_not_valid(&result), "{result:?}");
 
-    // A stale, unrevoked copy of the same key beside it, in either order,
-    // or as the secret key used to decrypt: still not Good.
+    // The first copy of a key decides: a stale, unrevoked copy after the
+    // current one, or the secret key used to decrypt, does not make it Good.
     let sig = detached(&alice, "", data);
-    for certs in [[armored.clone(), public_armor(&alice)].concat(),
-                  [public_armor(&alice), armored.clone()].concat()] {
-        let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
-        assert!(key_not_valid(&result), "{result:?}");
-    }
+    let certs = [armored.clone(), public_armor(&alice)].concat();
+    let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+    assert!(key_not_valid(&result), "{result:?}");
     let msg = encrypt(&alice, Some(&alice), true, b"from the thief");
     let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &armored, now()).unwrap();
     assert!(key_not_valid(&out.signatures), "{:?}", out.signatures);
@@ -1166,6 +1164,23 @@ fn a_gnupg_signing_subkey_signs() {
     let sig = gpg.run(&["--armor", "--detach-sign", "--local-user", &format!("{sub}!")], data);
     let public = gpg.run(&["--armor", "--export", "alice@example.org"], b"");
     assert!(good_signer(&engine::verify_detached(data, &sig, &public, now()).unwrap()));
+}
+
+/// One subkey listed many times is judged once: the cost stays linear.
+#[test]
+fn a_subkey_listed_many_times_is_judged_once() {
+    let alice = make(Spec { signing_subkey: true, ..Default::default() });
+    let data = b"payload";
+    let sig = subkey_sig(&alice, data);
+    let mut cert = alice.to_public_key();
+    let listing = cert.public_subkeys[1].clone();
+    cert.public_subkeys.extend(std::iter::repeat_n(listing, 2000));
+    let armored = armor_public(&cert);
+    let start = std::time::Instant::now();
+    assert!(good_signer(&engine::verify_detached(data, &sig, &armored, now()).unwrap()));
+    assert_eq!(engine::inspect_keys(&armored, now()).unwrap().len(), 1);
+    // Quadratic work here took minutes; linear takes well under a second.
+    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
 }
 
 // MARK: - Signature budget inside encrypted content

@@ -400,9 +400,13 @@ fn cert_metadata(cert: &SignedPublicKey, now: SystemTime) -> Result<&Signature, 
         Validity::Valid => (),
         _ => return Err(EngineError::PolicyViolation),
     }
+    // A subkey listed twice could hide a revocation in one listing: outbound
+    // policy refuses such a certificate rather than merging it.
+    let mut subkeys = std::collections::HashSet::new();
     if secs(cert.primary_key.created_at()) > now_secs(now)
         || !allowed_signing(&cert.primary_key)
         || !state.users.iter().any(|(_, revoked)| !revoked)
+        || !cert.public_subkeys.iter().all(|s| subkeys.insert(fp(&s.key)))
     {
         return Err(EngineError::PolicyViolation);
     }
@@ -455,7 +459,7 @@ fn allowed_encryption(key: &impl KeyDetails) -> bool {
     }
 }
 fn binding<'a>(
-    cert: &'a SignedPublicKey,
+    cert: &SignedPublicKey,
     sub: &'a pgp::composed::SignedPublicSubKey,
     now: SystemTime,
     signing: bool,
@@ -464,13 +468,9 @@ fn binding<'a>(
     if secs(sub.key.created_at()) > now_secs(now) {
         return Err(EngineError::PolicyViolation);
     }
-    // Every listing of this subkey counts: a revocation in any applies.
-    let fingerprint = sub.key.fingerprint();
-    let verified: Vec<&Signature> = cert
-        .public_subkeys
+    let verified: Vec<&Signature> = sub
+        .signatures
         .iter()
-        .filter(|o| o.key.fingerprint() == fingerprint)
-        .flat_map(|o| &o.signatures)
         .filter(|s| s.verify_subkey_binding(primary, &sub.key).is_ok())
         .collect();
     if verified

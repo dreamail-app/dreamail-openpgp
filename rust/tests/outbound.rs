@@ -918,6 +918,12 @@ fn signing_follows_the_senders_current_certificate() {
         .map(|_| ()),
         Err(EngineError::KeyRevoked)
     );
+    // A certificate listing a subkey twice is refused outbound.
+    let mut doubled = public(&alice().public_key);
+    let listing = doubled.public_subkeys[0].clone();
+    doubled.public_subkeys.push(listing);
+    let doubled = doubled.to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert_eq!(sign(&doubled), Err(EngineError::PolicyViolation));
     // The sender's own certificate is required, once.
     assert_eq!(sign(&bob().public_key), Err(EngineError::InvalidOptions));
     assert_eq!(sign(b""), Err(EngineError::InvalidOptions));

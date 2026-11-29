@@ -121,6 +121,20 @@ rPGP leaves to the application.
   armor blocks; excess input is an error, never a silently ignored suffix.
 - 32 session-key packets.
 
+**Signers**
+- A signing subkey counts only with the sign flag and a verifying
+  back-signature, so no other certificate can claim it; the binding or
+  self-signature granting signing must be in force (not expired, not dated
+  beyond the 10-minute clock skew).
+- Give each certificate once, current copy first: when a key appears more
+  than once, the first copy that holds the signing key decides. `decrypt`
+  puts the caller's certificates before the secret keys' own copies.
+- Inside encrypted content, each decompressed layer may hold at most 1 MiB
+  of packets before its data, and what follows the compressed packet is
+  still read to the end and authenticated (only padding may follow).
+  Signature packets directly inside the encrypted packet are bounded only by
+  the 48 MiB input.
+
 **Import**
 - Public import stores only certificates the engine parsed and checked,
   re-serialized; never the bytes handed in, and never secret material.
