@@ -164,6 +164,31 @@ fixed strings (`Ed25519`, `X25519`, `ECDSA`, `ECDH`, `EdDSALegacy`, `RSA`,
 imply the app trusts that identity. It is false when primary policy or
 subkey validation fails.
 
+Each subkey summary also includes `signing_usability`, a static assessment
+using the certificate and any matching secret subkey in that same key:
+
+| Value | Meaning |
+|---|---|
+| `not_eligible` | The primary certificate or subkey fails outbound signing policy, regardless of secret material. |
+| `no_secret_key` | The certificate permits signing, but the matching signing secret subkey is absent (including public-only certificates). |
+| `needs_reprotection` | The matching secret subkey is unprotected or its protection fails the same check used by signing: AES-256-GCM, Argon2id with 64 MiB, 3 passes and 1–4 lanes. |
+| `usable` | The certificate permits signing, the matching secret subkey exists and its protection parameters pass policy. |
+
+This additive field does not change `can_sign_outbound`, which remains a
+certificate-only assessment. It appears in all key summaries: inspection,
+import, generation and verification results. Public import and verification
+summaries describe public certificates and therefore never report `usable`.
+Secret inspection/import and generation include the matching secret context.
+Separate public and secret blocks are assessed independently, not merged.
+
+Inspection reads protection metadata only: it accepts no passphrase, performs
+no key derivation and does not unlock or validate encrypted secret material.
+`usable` therefore does not guarantee a correct passphrase or valid ciphertext.
+It reflects the supplied certificate at the supplied clock, not a separately
+stored certificate that may contain a newer revocation. Signing still checks
+the app's current certificate, selection and passphrase at execution. The
+inspection field neither changes policy v1 nor implies identity trust.
+
 ## Swift call pattern
 
 Use the existing C module, not a second crypto wrapper or a new SwiftPM

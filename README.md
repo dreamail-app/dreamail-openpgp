@@ -167,7 +167,15 @@ rPGP leaves to the application.
     microarchitectural observation of secret-key operations.
 
   Both are allow-listed in `rust/deny.toml` with their reason. Every other
-  advisory fails CI.
+  applicable advisory fails CI.
+- **AVX-512 advisory (not applicable to the pinned build):**
+  `curve25519-dalek` 4.1.3, [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620).
+  Its affected AVX-512 code is nightly-only; CI and releases use the pinned
+  stable compiler. RustSec explicitly lists stable compilation as a workaround.
+  The advisory is allow-listed for this build configuration, with a regression
+  check requiring re-evaluation if the locked dalek version or pinned stable
+  toolchain changes. This is not an exception for arbitrary builds of dalek;
+  remove or revisit it when rPGP can use the fixed dalek 5.1 release.
 - **Legacy algorithms** compiled into rPGP, with no feature to remove them,
   are refused by the policy above.
 - **Not evaluated:** designated revokers, third-party certifications (no web

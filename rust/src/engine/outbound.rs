@@ -375,7 +375,7 @@ pub fn generate_key(
             .map_err(|_| EngineError::Internal)?;
     }
     Ok(GeneratedKeyMaterial {
-        key: Cert::new(&public).summary(true, now),
+        key: Cert::new(&public).summary(Some(&key), now),
         profile: options.profile,
         public_key: public
             .to_armored_bytes(ArmorOptions::default())
@@ -852,7 +852,17 @@ fn encrypt_inner(
     Ok((plan, message))
 }
 
-/// Public component metadata. Usability is checked under outbound policy v1,
+/// Static signing checks; no passphrase or secret-key unlock is attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningUsability {
+    NotEligible,
+    NoSecretKey,
+    NeedsReprotection,
+    Usable,
+}
+
+/// Component metadata. Usability is checked under outbound policy v1,
 /// including primary validity; it does not imply the app trusts the identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubkeySummary {
@@ -863,11 +873,20 @@ pub struct SubkeySummary {
     pub expires: Option<u64>,
     pub can_sign_outbound: bool,
     pub can_encrypt_outbound: bool,
+    pub signing_usability: SigningUsability,
 }
 
-pub(super) fn inspect_subkeys(cert: &SignedPublicKey, now: SystemTime) -> Vec<SubkeySummary> {
+pub(super) fn inspect_subkeys(
+    cert: &SignedPublicKey,
+    secret: Option<&SignedSecretKey>,
+    now: SystemTime,
+) -> Vec<SubkeySummary> {
     // Do not call Cert::summary here: it calls this function.
     let primary_ok = cert_metadata(cert, now).is_ok();
+    let mut secrets = std::collections::BTreeMap::new();
+    for sub in secret.into_iter().flat_map(|key| &key.secret_subkeys) {
+        secrets.entry(fp(&sub.key)).or_insert(sub.key.secret_params());
+    }
     cert.public_subkeys
         .iter()
         .map(|sub| {
@@ -885,14 +904,26 @@ pub(super) fn inspect_subkeys(cert: &SignedPublicKey, now: SystemTime) -> Vec<Su
                 .and_then(|s| s.key_expiration_time())
                 .filter(|d| d.as_secs() != 0)
                 .map(|d| secs(sub.key.created_at()) + u64::from(d.as_secs()));
+            let fingerprint = fp(&sub.key);
+            let can_sign_outbound = primary_ok && sign.is_some();
+            let signing_usability = if !can_sign_outbound {
+                SigningUsability::NotEligible
+            } else {
+                match secrets.get(&fingerprint) {
+                    None => SigningUsability::NoSecretKey,
+                    Some(params) if check_protection(params).is_ok() => SigningUsability::Usable,
+                    Some(_) => SigningUsability::NeedsReprotection,
+                }
+            };
             SubkeySummary {
-                fingerprint: fp(&sub.key),
+                fingerprint,
                 algorithm: algorithm_name(sub.key.algorithm()),
                 version: sub.key.version().into(),
                 created: secs(sub.key.created_at()),
                 expires,
-                can_sign_outbound: primary_ok && sign.is_some(),
+                can_sign_outbound,
                 can_encrypt_outbound: primary_ok && encrypt.is_some(),
+                signing_usability,
             }
         })
         .collect()
@@ -1042,6 +1073,9 @@ mod tests {
                 SecretParams::Encrypted(EncryptedSecretParams::new(vec![0; 32].into(), params)),
             )
             .unwrap();
+            let inspected = Cert::new(&key.to_public_key()).summary(Some(&key), now());
+            assert!(inspected.subkeys[0].can_sign_outbound);
+            assert_eq!(inspected.subkeys[0].signing_usability, SigningUsability::NeedsReprotection);
             assert!(matches!(
                 signer(&key, &own(), &SigningOptions::default(), b"wrong", now()),
                 Err(EngineError::PolicyViolation)
@@ -1053,12 +1087,23 @@ mod tests {
             check_protection(plain.secret_params()),
             Err(EngineError::PolicyViolation)
         );
+        let mut unprotected = key().clone();
+        unprotected.secret_subkeys[0].key = plain;
+        let inspected = Cert::new(&unprotected.to_public_key()).summary(Some(&unprotected), now());
+        assert_eq!(inspected.subkeys[0].signing_usability, SigningUsability::NeedsReprotection);
         for (t, p, m) in [(3, 1, 16), (3, 4, 16)] {
             let params = SecretParams::Encrypted(EncryptedSecretParams::new(
                 vec![0; 32].into(),
                 standard(argon(t, p, m)),
             ));
             assert_eq!(check_protection(&params), Ok(()));
+            let mut key = key().clone();
+            key.secret_subkeys[0].key = pgp::packet::SecretSubkey::new(
+                key.secret_subkeys[0].key.public_key().clone(), params,
+            ).unwrap();
+            let inspected = Cert::new(&key.to_public_key()).summary(Some(&key), now());
+            // Header inspection must not unlock this deliberately invalid ciphertext.
+            assert_eq!(inspected.subkeys[0].signing_usability, SigningUsability::Usable);
         }
         assert!(signer(key(), &own(), &SigningOptions::default(), PW, now()).is_ok());
     }

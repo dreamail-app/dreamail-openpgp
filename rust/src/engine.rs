@@ -254,8 +254,8 @@ pub fn inspect_keys(data: &[u8], now: SystemTime) -> Result<Vec<KeySummary>, Eng
     if public.is_empty() && secret.is_empty() {
         return Err(EngineError::Malformed);
     }
-    let mut out: Vec<KeySummary> = public.iter().map(|k| Cert::new(k).summary(false, now)).collect();
-    out.extend(secret.iter().map(|k| Cert::new(&k.to_public_key()).summary(true, now)));
+    let mut out: Vec<KeySummary> = public.iter().map(|k| Cert::new(k).summary(None, now)).collect();
+    out.extend(secret.iter().map(|k| Cert::new(&k.to_public_key()).summary(Some(k), now)));
     Ok(out)
 }
 
@@ -270,7 +270,7 @@ pub fn import_public(data: &[u8], now: SystemTime) -> Result<Import, EngineError
     let mut keys = Vec::new();
     let mut armored = Zeroizing::new(Vec::new());
     for cert in &certs {
-        let summary = Cert::new(cert).summary(false, now);
+        let summary = Cert::new(cert).summary(None, now);
         if matches!(summary.validity, Validity::Broken | Validity::Unsupported) {
             continue;
         }
@@ -291,7 +291,7 @@ pub fn import_secret(data: &[u8], now: SystemTime) -> Result<Import, EngineError
     let mut keys = Vec::new();
     let mut armored = Zeroizing::new(Vec::new());
     for key in &secret {
-        let summary = Cert::new(&key.to_public_key()).summary(true, now);
+        let summary = Cert::new(&key.to_public_key()).summary(Some(key), now);
         if summary.validity != Validity::Valid {
             continue;
         }
@@ -489,17 +489,17 @@ impl<'a> Cert<'a> {
         }
     }
 
-    fn summary(&self, has_secret: bool, now: SystemTime) -> KeySummary {
+    fn summary(&self, secret: Option<&SignedSecretKey>, now: SystemTime) -> KeySummary {
         KeySummary {
             algorithm: outbound::algorithm_name(self.cert.primary_key.algorithm()),
             version: self.cert.primary_key.version().into(),
-            subkeys: outbound::inspect_subkeys(self.cert, now),
+            subkeys: outbound::inspect_subkeys(self.cert, secret, now),
             fingerprint: hex(self.fingerprint.as_bytes()),
             user_ids: self.users.iter()
                 .filter(|(_, revoked)| !revoked)
                 .filter_map(|(u, _)| u.id.as_str().map(str::to_owned))
                 .collect(),
-            has_secret,
+            has_secret: secret.is_some(),
             created: secs(self.cert.primary_key.created_at()),
             expires: self.expires,
             validity: self.validity(now),
@@ -671,7 +671,7 @@ fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: Syste
         .map(|d| u64::from(d.as_secs()))
         .filter(|d| *d != 0)
         .is_some_and(|d| now_s >= made + d);
-    let summary = cert.summary(false, now);
+    let summary = cert.summary(None, now);
     match summary.validity {
         Validity::Broken => SignatureResult::Bad,
         Validity::Unsupported => SignatureResult::Unsupported,

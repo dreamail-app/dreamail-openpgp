@@ -9,6 +9,7 @@ import unittest
 import tempfile
 import sys
 import subprocess
+import tomllib
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
@@ -27,6 +28,19 @@ def days_ago(days: float) -> str:
 def lock(*packages: tuple[str, str]) -> str:
     return "version = 4\n" + "".join(
         f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in packages)
+
+
+class AdvisoryConfigurationTests(unittest.TestCase):
+    def test_avx512_exception_requires_dalek_4_1_3_and_pinned_stable(self):
+        crate = HERE.parent / "rust"
+        policy = tomllib.loads((crate / "deny.toml").read_text())
+        if not any(item["id"] == "RUSTSEC-2026-0620" for item in policy["advisories"]["ignore"]):
+            return
+        packages = tomllib.loads((crate / "Cargo.lock").read_text())["package"]
+        versions = {p["version"] for p in packages if p["name"] == "curve25519-dalek"}
+        self.assertEqual(versions, {"4.1.3"}, "Re-evaluate the AVX-512 advisory exception")
+        toolchain = tomllib.loads((crate / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        self.assertRegex(toolchain, r"^\d+\.\d+\.\d+$", "AVX-512 exception requires pinned stable Rust")
 
 
 class SupplyChainTests(unittest.TestCase):

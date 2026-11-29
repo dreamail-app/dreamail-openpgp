@@ -6,6 +6,12 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 [advisories]
 # Every advisory fails the check unless listed here with a reason.
 ignore = [
+    # curve25519-dalek 4.1.3: the affected AVX-512 backend is nightly-only.
+    # CI and releases use the pinned stable compiler, so it is not compiled.
+    # RustSec lists stable compilation as a workaround. The configuration
+    # regression in test_upgrade_rpgp.py requires re-evaluation if either
+    # the dalek version or stable-toolchain invariant changes.
+    { id = "RUSTSEC-2026-0620", reason = "not affected: dalek 4.1.3 AVX-512 is nightly-only; pinned stable toolchain; guarded by test_upgrade_rpgp.py; see README" },
     # rsa 0.9.10, "Marvin Attack: potential key recovery through timing
     # sidechannels". No fixed 0.9 release exists; rPGP depends on it. It
     # needs a timing oracle on RSA decryption: an attacker who can measure

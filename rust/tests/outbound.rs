@@ -147,6 +147,67 @@ fn generated_profiles_have_valid_expiring_separate_protected_keys_and_revocation
 }
 
 #[test]
+fn signing_inspection_distinguishes_public_missing_secret_and_usable_keys() {
+    let signing = |summary: &engine::KeySummary| {
+        summary.subkeys.iter().find(|s| s.can_sign_outbound).unwrap().signing_usability
+    };
+    for key in [alice(), bob()] {
+        assert_eq!(signing(&key.key), SigningUsability::Usable);
+        let inspected = engine::inspect_keys(&key.secret_key, now()).unwrap();
+        assert_eq!(inspected, vec![key.key.clone()]);
+        assert_eq!(engine::import_secret(&key.secret_key, now()).unwrap().keys, inspected);
+        assert_eq!(signing(&engine::inspect_keys(&key.public_key, now()).unwrap()[0]), SigningUsability::NoSecretKey);
+        let public_import = engine::import_public(&key.secret_key, now()).unwrap();
+        assert!(!public_import.keys[0].has_secret);
+        assert_eq!(signing(&public_import.keys[0]), SigningUsability::NoSecretKey);
+        let bundle = [key.public_key.as_slice(), key.secret_key.as_slice()].concat();
+        let bundled = engine::inspect_keys(&bundle, now()).unwrap();
+        assert_eq!(bundled.len(), 2);
+        assert_eq!(signing(&bundled[0]), SigningUsability::NoSecretKey);
+        assert_eq!(signing(&bundled[1]), SigningUsability::Usable);
+        assert!(inspected[0].subkeys.iter().filter(|s| !s.can_sign_outbound)
+            .all(|s| s.signing_usability == SigningUsability::NotEligible));
+
+        let mut partial = private(&key.secret_key);
+        let public_signer = partial.to_public_key().public_subkeys[0].clone();
+        partial.secret_subkeys.remove(0);
+        partial.public_subkeys.push(public_signer);
+        let armored = partial.to_armored_bytes(ArmorOptions::default()).unwrap();
+        let missing = engine::inspect_keys(&armored, now()).unwrap();
+        assert!(missing[0].has_secret);
+        assert_eq!(signing(&missing[0]), SigningUsability::NoSecretKey);
+
+        let expired = now() + Duration::from_secs(u64::from(DEFAULT_EXPIRY_SECS));
+        assert!(engine::inspect_keys(&key.secret_key, expired).unwrap()[0].subkeys.iter()
+            .all(|s| s.signing_usability == SigningUsability::NotEligible));
+        assert!(engine::inspect_keys(&key.revocation, now()).unwrap()[0].subkeys.iter()
+            .all(|s| s.signing_usability == SigningUsability::NotEligible));
+    }
+}
+
+#[test]
+fn signing_inspection_serializes_usability_through_the_c_abi() {
+    let mut unprotected = private(&alice().secret_key);
+    unprotected.secret_subkeys[0].key.remove_password(&Password::from(PW)).unwrap();
+    let unprotected = unprotected.to_armored_bytes(ArmorOptions::default()).unwrap();
+    for (bytes, expected) in [
+        (alice().public_key.as_slice(), "no_secret_key"),
+        (alice().secret_key.as_slice(), "usable"),
+        (unprotected.as_slice(), "needs_reprotection"),
+    ] {
+        unsafe {
+            let reply = dm_pgp_inspect_keys(bytes.as_ptr(), bytes.len(), 1_800_000_000);
+            let json = ffi_json(&reply.json);
+            dm_pgp_free(reply);
+            assert_eq!(json["ok"], true);
+            assert_eq!(json["keys"][0]["subkeys"][0]["can_sign_outbound"], true);
+            assert_eq!(json["keys"][0]["subkeys"][0]["signing_usability"], expected);
+            assert_eq!(json["keys"][0]["subkeys"][1]["signing_usability"], "not_eligible");
+        }
+    }
+}
+
+#[test]
 fn detached_signatures_verify_with_the_actual_subkey_and_detect_changes() {
     for key in [alice(), bob()] {
         let data = b"Content-Type: text/plain\r\n\r\nHello\r\n";
@@ -636,6 +697,8 @@ fn invalid_signing_subkey_bindings_fail_before_using_secret_material() {
             .to_public_key()
             .to_armored_bytes(ArmorOptions::default())
             .unwrap();
+        let inspected = engine::inspect_keys(&secret, now() + Duration::from_secs(2)).unwrap();
+        assert_eq!(inspected[0].subkeys[0].signing_usability, SigningUsability::NotEligible, "{case}");
         assert_eq!(
             sign_detached(
                 b"data",

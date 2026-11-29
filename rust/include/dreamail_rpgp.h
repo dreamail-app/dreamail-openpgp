@@ -40,7 +40,8 @@ DMResult dm_pgp_decrypt(const uint8_t *message, size_t message_len,
                         const uint8_t *passphrase, size_t passphrase_len,
                         const uint8_t *certs, size_t certs_len,
                         int64_t now_unix);
-// What the keys are, with their validity; `data` is empty.
+// What the keys are, with their validity; `data` is empty. Subkeys include
+// signing_usability (see docs/OUTBOUND.md); inspection never unlocks secrets.
 DMResult dm_pgp_inspect_keys(const uint8_t *data, size_t data_len, int64_t now_unix);
 // Public keys that may be stored (not broken, supported algorithm),
 // re-serialized in `data`; never secret material.
