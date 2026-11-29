@@ -574,10 +574,10 @@ fn capped<T: PartialEq>(items: Vec<T>) -> Result<Vec<T>, EngineError> {
     for item in items {
         if !out.contains(&item) {
             out.push(item);
+            if out.len() > MAX_SIGNATURES {
+                return Err(EngineError::Malformed);
+            }
         }
-    }
-    if out.len() > MAX_SIGNATURES {
-        return Err(EngineError::Malformed);
     }
     Ok(out)
 }
@@ -603,21 +603,30 @@ pub fn verify_detached(
         // Several armored blocks may follow one another.
         let text = String::from_utf8_lossy(signature);
         let mut all = Vec::new();
-        for block in split_armor_blocks(&text).into_iter().take(MAX_SIGNATURES * 4) {
+        for (index, block) in split_armor_blocks(&text).into_iter().enumerate() {
+            if index >= MAX_SIGNATURES * 4 {
+                return Err(EngineError::Malformed);
+            }
             let (iter, _) = DetachedSignature::from_armor_many(Cursor::new(block.into_bytes()))
                 .map_err(|_| EngineError::Malformed)?;
-            for sig in iter.take(MAX_SIGNATURES * 4) {
+            for sig in iter.take(MAX_SIGNATURES * 4 + 1) {
                 all.push(sig.map_err(|_| EngineError::Malformed)?);
+                if all.len() > MAX_SIGNATURES * 4 {
+                    return Err(EngineError::Malformed);
+                }
             }
         }
         all
     } else {
         DetachedSignature::from_bytes_many(BufReader::new(Cursor::new(signature)))
             .map_err(|_| EngineError::Malformed)?
-            .take(MAX_SIGNATURES * 4)
+            .take(MAX_SIGNATURES * 4 + 1)
             .collect::<Result<_, _>>()
             .map_err(|_| EngineError::Malformed)?
     };
+    if sigs.len() > MAX_SIGNATURES * 4 {
+        return Err(EngineError::Malformed);
+    }
     let sigs = capped(sigs)?;
     if sigs.is_empty() {
         return Err(EngineError::Malformed);
@@ -677,12 +686,7 @@ pub fn decrypt(
     let addressed = recipients(&parsed, &secrets)?;
 
     let password = Password::from(passphrase);
-    let ring = TheRing {
-        secret_keys: secrets.iter().collect(),
-        key_passwords: secrets.iter().map(|_| &password).collect(),
-        decrypt_options: decryption_options(),
-        ..Default::default()
-    };
+    let ring = decryption_ring(&secrets, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
@@ -720,6 +724,16 @@ pub fn decrypt(
         }
     }
     Ok(Decryption { integrity_protected: true, signatures, plaintext })
+}
+
+fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
+    TheRing {
+        secret_keys: secrets.iter().collect(),
+        // rPGP tries every candidate password for each matching key.
+        key_passwords: vec![password],
+        decrypt_options: decryption_options(),
+        ..Default::default()
+    }
 }
 
 /// What rPGP may decrypt besides SEIPD v1 and v2: GnuPG's OCB Encrypted
@@ -859,5 +873,98 @@ fn cause(error: &PgpError) -> Cause<'_> {
             }
         }
         _ => Cause::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn distinct_signature_limit_stops_comparisons_at_the_first_excess_item() {
+        struct Item(usize, Arc<AtomicUsize>);
+        impl PartialEq for Item {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0 == other.0
+            }
+        }
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let items = (0..100).map(|i| Item(i, comparisons.clone())).collect();
+        assert!(matches!(capped(items), Err(EngineError::Malformed)));
+        assert_eq!(
+            comparisons.load(Ordering::Relaxed),
+            MAX_SIGNATURES * (MAX_SIGNATURES + 1) / 2
+        );
+        assert_eq!(capped(vec![1; 100]).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn multi_certificate_ring_tries_a_wrong_password_once_per_matching_key() {
+        use pgp::composed::{
+            EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder, SubkeyParamsBuilder,
+        };
+        use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        let keys: Vec<_> = ["Alice", "Bob"]
+            .into_iter()
+            .map(|uid| {
+                SecretKeyParamsBuilder::default()
+                    .key_type(KeyType::Ed25519Legacy)
+                    .can_certify(true)
+                    .primary_user_id(uid.into())
+                    .passphrase(Some("correct".into()))
+                    .subkeys(vec![SubkeyParamsBuilder::default()
+                        .key_type(KeyType::ECDH(
+                            pgp::crypto::ecc_curve::ECCCurve::Curve25519Legacy,
+                        ))
+                        .can_encrypt(EncryptionCaps::All)
+                        .passphrase(Some("correct".into()))
+                        .build()
+                        .unwrap()])
+                    .build()
+                    .unwrap()
+                    .generate(rand::thread_rng())
+                    .unwrap()
+            })
+            .collect();
+        let public = keys[0].to_public_key();
+        let mut builder = MessageBuilder::from_bytes("", &b"secret"[..])
+            .seipd_v1(rand::thread_rng(), SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(rand::thread_rng(), &public.public_subkeys[0])
+            .unwrap();
+        let ciphertext = builder.to_vec(rand::thread_rng()).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let password = Password::from(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Zeroizing::new(b"wrong".to_vec())
+        });
+        let message = Message::from_bytes(Cursor::new(&ciphertext)).unwrap();
+        assert!(message
+            .decrypt_the_ring(decryption_ring(&keys, &password), true)
+            .is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let bundle = keys
+            .iter()
+            .flat_map(|k| k.to_armored_bytes(ArmorOptions::default()).unwrap())
+            .collect::<Vec<_>>();
+        for pw in [b"wrong".as_slice(), b""] {
+            assert_eq!(
+                decrypt(&ciphertext, &bundle, pw, b"", SystemTime::now()),
+                Err(EngineError::PassphraseRequired)
+            );
+        }
+        assert_eq!(
+            decrypt(&ciphertext, &bundle, b"correct", b"", SystemTime::now())
+                .unwrap()
+                .plaintext
+                .as_slice(),
+            b"secret"
+        );
     }
 }

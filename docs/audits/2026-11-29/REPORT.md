@@ -1,5 +1,38 @@
 What this repo does: dreamail-openpgp provides OpenPGP key handling, incoming verification/decryption, and outgoing key creation, signing and encryption through Rust and a C interface for Swift. It ships as a macOS XCFramework. This review assumes a personal email client with several accounts, background operations and potentially hostile messages and imported keys.
 
+## Ponytail remediation — 29 November 2026
+
+All eight numbered Ponytail findings below are addressed. The rest of this file
+preserves the original audit of `9f1c2a0`; its source line numbers refer to that
+revision. The three security leads and the audit's incomplete final verification
+remain open. Ordinary development regression tests below do not validate those
+separate security hypotheses.
+
+| Item | Change | Regression evidence |
+|---|---|---|
+| 1 | One candidate password for the whole decryption ring | Two protected certificates; actual password-read counter stays at one for the matching key; correct, wrong and empty passwords |
+| 2 | Reject immediately after the seventeenth distinct signature | Comparison counter stops at the first excess item; cleartext excess and duplicate cases |
+| 3 | Reject over 64 detached packets in total, consistently across encodings | 64 duplicates accepted; distinct 65th rejected in binary, one armor block, two blocks and 65 blocks |
+| 4 | Protect existing promotion gates with tests | Fake `gh`: old/new/wrong-SHA/failed/cancelled/missing runs and changed PR head; mocked `--no-checks` main path checks the actual lockfile and forbids real subprocess/network calls |
+| 5 | Cover imported-key protection policy boundaries | Unsupported S2K/cipher/AEAD and each out-of-range Argon2 parameter rejected before unlock; accepted range endpoints and protected-key control |
+| 6 | Cover certificate, pin and tie-break selection | Duplicate selected certificates rejected; valid pin works; equal-time subkeys in both orders, with and without a lower-priority explicit pin; actual encrypted-recipient fingerprint multiset matches the plan |
+| 7 | Unlock the selected signing subkey once per call | Signing succeeds with a password callback that panics if read again; dependency secret types require zeroization on drop; original key stays encrypted; both signing operations retain round-trip coverage |
+| 8 | Document duplicate top-level fields versus nested map keys | Last nested value retained; duplicate top-level field and invalid retained pin rejected |
+
+Validation: **47 Rust tests passed** (4 unit, 32 incoming, 11 outgoing), using the
+already installed GnuPG 2.4.9 for interoperability; **8 Python tests passed**,
+including the scenario tables above; Clippy passed with warnings denied.
+Independent OpenPGP.js checks passed in both directions for `modern` and
+`nist_curves`. Focused, read-only Ponytail and security reviews found no actionable
+issue in this change. Dependencies and public APIs are unchanged.
+
+The system's GnuPG 2.5 initially failed the four tests that explicitly require
+2.4; rerunning with the local 2.4.9 passed all four. No permanent tool or Git
+configuration was changed. No new latency benchmark or XCFramework release build
+was performed for this follow-up.
+
+## Original audit
+
 ## Audit status and scope
 
 **Partial audit — final independent record verification is incomplete.** The service refused the first final verifier because of a usage limit; the remaining final checks were stopped. Each of the three security leads received a fresh independent source review, but none completed the separate final-record review. They remain `needs_validation`, without severity or a demonstrated exploit.

@@ -943,3 +943,93 @@ fn ffi_round_trip_clock_and_garbage() {
     }
 }
 
+
+#[test]
+fn detached_packet_limit_is_identical_for_binary_and_armor() {
+    use pgp::{composed::Deserializable, ser::Serialize};
+    let alice = generate("Alice <alice@example.org>", None);
+    let certs = public_armor(&alice);
+    let one = DetachedSignature::from_armor_single(detached(&alice, "", b"payload").as_slice())
+        .unwrap()
+        .0;
+    let other = DetachedSignature::from_armor_single(detached(&alice, "", b"other").as_slice())
+        .unwrap()
+        .0;
+    let armor = |sigs: &[DetachedSignature]| {
+        let mut bytes = Vec::new();
+        pgp::armor::write(
+            &sigs,
+            pgp::armor::BlockType::Signature,
+            &mut bytes,
+            None,
+            false,
+        )
+        .unwrap();
+        bytes
+    };
+    let duplicates = vec![one.clone(); engine::MAX_SIGNATURES * 4];
+    let blocks = one.to_armored_bytes(ArmorOptions::default()).unwrap();
+    for accepted in [
+        duplicates.to_bytes().unwrap(),
+        armor(&duplicates),
+        blocks.repeat(64),
+    ] {
+        assert!(good_signer(
+            &engine::verify_detached(b"payload", &accepted, &certs, now()).unwrap()
+        ));
+    }
+    let mut excess = duplicates.clone();
+    excess.push(other.clone());
+    for rejected in [
+        excess.to_bytes().unwrap(),
+        armor(&excess),
+        [armor(&duplicates), armor(std::slice::from_ref(&other))].concat(),
+        [blocks.repeat(64), armor(&[other])].concat(),
+    ] {
+        assert_eq!(
+            engine::verify_detached(b"payload", &rejected, &certs, now()),
+            Err(EngineError::Malformed)
+        );
+    }
+}
+
+#[test]
+fn cleartext_distinct_signature_limit_preserves_duplicate_handling() {
+    let alice = generate("Alice <alice@example.org>", None);
+    let certs = public_armor(&alice);
+    let one = CleartextSignedMessage::sign(
+        thread_rng(),
+        "payload",
+        &alice.primary_key,
+        &Password::empty(),
+    )
+    .unwrap();
+    let config = one.signatures()[0].config().unwrap().clone();
+    let signatures: Vec<_> = (0..17)
+        .map(|i| {
+            let config = retimed(&config, ts(i), vec![]);
+            config
+                .sign(&alice.primary_key, &Password::empty(), &b"payload"[..])
+                .unwrap()
+        })
+        .collect();
+    let message = |signatures| {
+        CleartextSignedMessage::new_many("payload", |_| Ok(signatures))
+            .unwrap()
+            .to_armored_bytes(ArmorOptions::default())
+            .unwrap()
+    };
+    assert!(good_signer(
+        &engine::verify_cleartext(
+            &message(vec![one.signatures()[0].clone(); 100]),
+            &certs,
+            now()
+        )
+        .unwrap()
+        .signatures
+    ));
+    assert_eq!(
+        engine::verify_cleartext(&message(signatures), &certs, now()),
+        Err(EngineError::Malformed)
+    );
+}

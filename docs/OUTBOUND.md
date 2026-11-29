@@ -46,8 +46,10 @@ pointers must reference readable memory; no C API can validate arbitrary
 addresses. Calls can be expensive: invoke them off the main thread. Do not
 install a `log` logger in the host process.
 
-Options are UTF-8 JSON, at most 16 KiB. Unknown/duplicate fields and unknown
-schema versions fail. `schema_version` defaults to `1`. Never put passphrases
+Options are UTF-8 JSON, at most 16 KiB. Unknown or duplicate top-level fields
+and unknown schema versions fail. Within the `encryption_keys` map, a repeated
+primary fingerprint keeps its last value; that selection is still fully validated.
+`schema_version` defaults to `1`. Never put passphrases
 or secret material in options: use the separate byte inputs. Passphrases are
 nonempty byte strings up to 1024 bytes. Key bundles are at most 1 MiB, with at
 most 32 selected encryption certificates including the sender. Payloads and

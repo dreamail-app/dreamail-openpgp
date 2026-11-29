@@ -573,12 +573,12 @@ fn check_protection(params: &SecretParams) -> Result<(), EngineError> {
     }
     Ok(())
 }
-fn signer<'a>(
-    key: &'a SignedSecretKey,
+fn signer(
+    key: &SignedSecretKey,
     options: &SigningOptions,
     passphrase: &[u8],
     now: SystemTime,
-) -> Result<&'a pgp::packet::SecretSubkey, EngineError> {
+) -> Result<pgp::packet::SecretSubkey, EngineError> {
     check_schema(options.schema_version)?;
     clock(now)?;
     let public = key.to_public_key();
@@ -598,10 +598,12 @@ fn signer<'a>(
         .key;
     check_protection(sub.secret_params())?;
     let pw = password(passphrase)?;
-    sub.unlock(&pw, |_, _| Ok(()))
-        .map_err(|_| EngineError::BadPassphrase)?
-        .map_err(|_| EngineError::Internal)?;
-    Ok(sub)
+    // rPGP's plain secret parameters zeroize on drop; keep this copy in this call only.
+    sub.unlock(&pw, |_, plain| {
+        pgp::packet::SecretSubkey::new(sub.public_key().clone(), SecretParams::Plain(plain.clone()))
+    })
+    .map_err(|_| EngineError::BadPassphrase)?
+    .map_err(|_| EngineError::Internal)
 }
 
 pub fn sign_detached(
@@ -616,12 +618,12 @@ pub fn sign_detached(
     let sub = signer(&key, options, passphrase, now)?;
     let signature = DetachedSignature::sign_binary_data_with_subpackets(
         rng()?,
-        sub,
-        &password(passphrase)?,
+        &sub,
+        &Password::empty(),
         HashAlgorithm::Sha256,
         data,
         SubpacketConfig::UserDefined {
-            hashed: subpackets(sub, clock(now)?)?,
+            hashed: subpackets(&sub, clock(now)?)?,
             unhashed: vec![],
         },
     )
@@ -761,19 +763,13 @@ pub fn sign_encrypt(
     if fp(&key.primary_key) != fingerprint(&options.sender_fingerprint)? {
         return Err(EngineError::PolicyViolation);
     }
-    encrypt_inner(
-        data,
-        certs,
-        options,
-        Some((sub, password(passphrase)?)),
-        now,
-    )
+    encrypt_inner(data, certs, options, Some(&sub), now)
 }
 fn encrypt_inner(
     data: &[u8],
     certs: &[u8],
     options: &EncryptionOptions,
-    signer: Option<(&pgp::packet::SecretSubkey, Password)>,
+    signer: Option<&pgp::packet::SecretSubkey>,
     now: SystemTime,
 ) -> Result<(EncryptionPlan, Vec<u8>), EngineError> {
     check_size(data)?;
@@ -790,10 +786,10 @@ fn encrypt_inner(
             .encrypt_to_key(rng()?, &cert.public_subkeys[index].key)
             .map_err(|_| EngineError::Internal)?;
     }
-    if let Some((key, pw)) = signer {
+    if let Some(key) = signer {
         builder.sign_with_subpackets(
             key,
-            pw,
+            Password::empty(),
             HashAlgorithm::Sha256,
             SubpacketConfig::UserDefined {
                 hashed: subpackets(key, clock(now)?)?,
@@ -854,4 +850,128 @@ pub(super) fn inspect_subkeys(cert: &SignedPublicKey, now: SystemTime) -> Vec<Su
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgp::types::{EncryptedSecretParams, PlainSecretParams};
+    use std::{sync::OnceLock, time::Duration};
+
+    const PW: &[u8] = b"unit-test-only-passphrase";
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+    fn key() -> &'static SignedSecretKey {
+        static KEY: OnceLock<SignedSecretKey> = OnceLock::new();
+        KEY.get_or_init(|| {
+            let generated = generate_key(
+                &KeyGenerationOptions {
+                    schema_version: 1,
+                    profile: Profile::Modern,
+                    user_id: "Test <test@example.org>".into(),
+                    expires_in_secs: DEFAULT_EXPIRY_SECS,
+                },
+                PW,
+                now(),
+            )
+            .unwrap();
+            secret_key(&generated.secret_key).unwrap()
+        })
+    }
+
+    #[test]
+    fn selected_signer_does_not_read_a_password_again_when_signing() {
+        fn zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroizes_on_drop::<PlainSecretParams>();
+        zeroizes_on_drop::<SecretParams>();
+        assert!(matches!(
+            signer(key(), &SigningOptions::default(), b"wrong", now()),
+            Err(EngineError::BadPassphrase)
+        ));
+        let unlocked = signer(key(), &SigningOptions::default(), PW, now()).unwrap();
+        let unexpected_password =
+            Password::from(|| -> Zeroizing<Vec<u8>> { panic!("second password derivation") });
+        let sig = DetachedSignature::sign_binary_data(
+            rand::thread_rng(),
+            &unlocked,
+            &unexpected_password,
+            HashAlgorithm::Sha256,
+            &b"payload"[..],
+        )
+        .unwrap();
+        sig.verify(unlocked.public_key(), b"payload").unwrap();
+        assert!(key().secret_subkeys[0].key.secret_params().is_encrypted());
+    }
+
+    #[test]
+    fn imported_signer_protection_rejects_unsupported_parameters_before_unlock() {
+        let argon = |t, p, m_enc| StringToKey::Argon2 {
+            salt: [0; 16],
+            t,
+            p,
+            m_enc,
+        };
+        let aead = |sym_alg, aead_mode, s2k| S2kParams::Aead {
+            sym_alg,
+            aead_mode,
+            s2k,
+            nonce: vec![0; 12].into(),
+        };
+        let standard = |s2k| aead(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Gcm, s2k);
+        let mut rejected = vec![
+            aead(
+                SymmetricKeyAlgorithm::AES128,
+                AeadAlgorithm::Gcm,
+                argon(3, 1, 16),
+            ),
+            aead(
+                SymmetricKeyAlgorithm::AES256,
+                AeadAlgorithm::Ocb,
+                argon(3, 1, 16),
+            ),
+            standard(StringToKey::Simple {
+                hash_alg: HashAlgorithm::Sha256,
+            }),
+            S2kParams::Cfb {
+                sym_alg: SymmetricKeyAlgorithm::AES256,
+                s2k: StringToKey::Simple {
+                    hash_alg: HashAlgorithm::Sha256,
+                },
+                iv: vec![0; 16].into(),
+            },
+        ];
+        for (t, p, m) in [
+            (0, 1, 16),
+            (4, 1, 16),
+            (3, 0, 16),
+            (3, 5, 16),
+            (3, 1, 2),
+            (3, 1, 17),
+        ] {
+            rejected.push(standard(argon(t, p, m)));
+        }
+        for params in rejected {
+            let mut key = key().clone();
+            let sub = &mut key.secret_subkeys[0].key;
+            // Invalid ciphertext plus a wrong password makes any attempted unlock fail differently.
+            *sub = pgp::packet::SecretSubkey::new(
+                sub.public_key().clone(),
+                SecretParams::Encrypted(EncryptedSecretParams::new(vec![0; 32].into(), params)),
+            )
+            .unwrap();
+            assert!(matches!(
+                signer(&key, &SigningOptions::default(), b"wrong", now()),
+                Err(EngineError::PolicyViolation)
+            ));
+        }
+        for (t, p, m) in [(1, 1, 3), (3, 4, 16)] {
+            let params = SecretParams::Encrypted(EncryptedSecretParams::new(
+                vec![0; 32].into(),
+                standard(argon(t, p, m)),
+            ));
+            assert_eq!(check_protection(&params), Ok(()));
+        }
+        assert!(signer(key(), &SigningOptions::default(), PW, now()).is_ok());
+    }
 }

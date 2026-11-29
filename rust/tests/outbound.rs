@@ -13,7 +13,7 @@ use pgp::{
     },
     crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
     packet::{SignatureType, SubpacketData},
-    types::{Password, S2kParams, SecretParams, StringToKey},
+    types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey},
 };
 use serde_json::{json, Value};
 use std::{
@@ -658,4 +658,152 @@ fn unselected_certificates_do_not_receive_a_session_key_and_self_is_deduplicated
         ),
         Err(EngineError::PolicyViolation)
     );
+}
+
+#[test]
+fn nested_duplicate_subkey_pins_keep_the_last_value_but_duplicate_fields_fail() {
+    let json = br#"{"recipient_fingerprints":[],"sender_fingerprint":"A","encryption_keys":{"A":"first","A":"last"}}"#;
+    let parsed: EncryptionOptions = options(json).unwrap();
+    assert_eq!(parsed.encryption_keys["A"], "last");
+    assert!(matches!(
+        options::<SigningOptions>(br#"{"schema_version":1,"schema_version":1}"#),
+        Err(EngineError::InvalidOptions)
+    ));
+    let json = format!(
+        r#"{{"recipient_fingerprints":[],"sender_fingerprint":"{0}","encryption_keys":{{"{0}":"{1}","{0}":"invalid"}}}}"#,
+        alice().key.fingerprint,
+        hex_fingerprint(&public(&alice().public_key).public_subkeys[1].key)
+    );
+    assert_eq!(
+        plan_encryption(
+            &alice().public_key,
+            &options(json.as_bytes()).unwrap(),
+            now()
+        ),
+        Err(EngineError::InvalidOptions)
+    );
+}
+
+#[test]
+fn recipient_selection_rejects_duplicate_certificates_and_honors_valid_pins() {
+    let options = enc_options();
+    let duplicated = [bundle(), bob().public_key.clone()].concat();
+    assert_eq!(
+        plan_encryption(&duplicated, &options, now()),
+        Err(EngineError::InvalidOptions)
+    );
+    assert_eq!(
+        encrypt(b"data", &duplicated, &options, now()),
+        Err(EngineError::InvalidOptions)
+    );
+    let mut options = options;
+    let pin = hex_fingerprint(&public(&bob().public_key).public_subkeys[1].key);
+    options
+        .encryption_keys
+        .insert(bob().key.fingerprint.clone(), pin.clone());
+    let planned = plan_encryption(&bundle(), &options, now()).unwrap();
+    assert_eq!(
+        planned
+            .recipients
+            .iter()
+            .find(|r| r.fingerprint == bob().key.fingerprint)
+            .unwrap()
+            .encryption_key_fingerprint,
+        pin
+    );
+    let (executed, encrypted) = encrypt(b"pinned", &bundle(), &options, now()).unwrap();
+    assert_eq!(planned, executed);
+    assert_eq!(
+        engine::decrypt(&encrypted, &bob().secret_key, PW, &bundle(), now())
+            .unwrap()
+            .plaintext
+            .as_slice(),
+        b"pinned"
+    );
+}
+
+#[test]
+fn equal_time_subkeys_select_the_same_actual_recipient_in_any_order() {
+    let mut cert = public(&bob().public_key);
+    let additional = public(&alice().public_key).public_subkeys[1].key.clone();
+    let key = private(&bob().secret_key);
+    let binding = cert.public_subkeys[1].signatures[0]
+        .config()
+        .unwrap()
+        .clone()
+        .sign_subkey_binding(
+            &key.primary_key,
+            key.primary_key.public_key(),
+            &Password::from(PW),
+            &additional,
+        )
+        .unwrap();
+    assert_eq!(
+        additional.created_at(),
+        cert.public_subkeys[1].key.created_at()
+    );
+    cert.public_subkeys
+        .push(pgp::composed::SignedPublicSubKey::new(
+            additional,
+            vec![binding],
+        ));
+    let mut fingerprints: Vec<_> = cert
+        .public_subkeys
+        .iter()
+        .skip(1)
+        .map(|s| hex_fingerprint(&s.key))
+        .collect();
+    fingerprints.sort();
+    for reverse in [false, true] {
+        if reverse {
+            cert.public_subkeys.reverse();
+        }
+        let bytes = [
+            alice().public_key.clone(),
+            cert.to_armored_bytes(ArmorOptions::default()).unwrap(),
+        ]
+        .concat();
+        for pin in [None, Some(fingerprints[0].clone())] {
+            let expected = pin.as_ref().unwrap_or(&fingerprints[1]);
+            let mut options = enc_options();
+            if let Some(pin) = &pin {
+                options
+                    .encryption_keys
+                    .insert(bob().key.fingerprint.clone(), pin.clone());
+            }
+            let planned = plan_encryption(&bytes, &options, now()).unwrap();
+            let (executed, encrypted) = encrypt(b"stable", &bytes, &options, now()).unwrap();
+            assert_eq!(planned, executed);
+            assert_eq!(
+                &planned
+                    .recipients
+                    .iter()
+                    .find(|r| r.fingerprint == bob().key.fingerprint)
+                    .unwrap()
+                    .encryption_key_fingerprint,
+                expected
+            );
+            let message = Message::from_armor(encrypted.as_slice()).unwrap().0;
+            let Message::Encrypted { esk, .. } = message else {
+                panic!("not encrypted")
+            };
+            let mut actual: Vec<_> = esk
+                .iter()
+                .map(|e| match e {
+                    pgp::composed::Esk::PublicKeyEncryptedSessionKey(k) => {
+                        k.fingerprint().unwrap().unwrap().to_string().to_uppercase()
+                    }
+                    _ => panic!("unexpected password recipient"),
+                })
+                .collect();
+            let mut selected: Vec<_> = planned
+                .recipients
+                .iter()
+                .map(|r| r.encryption_key_fingerprint.clone())
+                .collect();
+            actual.sort();
+            selected.sort();
+            assert_eq!(actual, selected);
+        }
+    }
 }

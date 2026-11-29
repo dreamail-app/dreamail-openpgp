@@ -116,7 +116,9 @@ rPGP leaves to the application.
 **Limits**
 - Input: 48 MiB.
 - Plaintext after decompression: 64 MiB, which stops compression bombs.
-- 16 signatures per message, with duplicates removed.
+- 16 signatures per message, with duplicates removed. Detached verification
+  accepts at most 64 signature packets in total (binary or armored) and 64
+  armor blocks; excess input is an error, never a silently ignored suffix.
 - 32 session-key packets.
 
 **Import**
