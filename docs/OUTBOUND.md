@@ -92,6 +92,42 @@ beyond ten years. Outbound timestamps must fit OpenPGP's 32-bit time range.
 Returns public/secret/revocation material and `key`, `profile`, `policy_version`
 in JSON. Persist the protected key and backup before enabling it for sending.
 
+### `dm_pgp_merge_certificates(stored, update, now_unix)`
+
+Returns the union of exactly two public certificates for the same primary
+key packet. Accepts armored or binary input, including partial updates with
+only a revocation or a new binding. Rejects secret material, multiple keys,
+a different primary key and invalid owner signatures. It never accesses or
+modifies storage. Save the returned certificate only after checking success.
+The result uses `keys` and `policy_version` in JSON and public armor in `data`;
+free it with `dm_pgp_free`. Errors return no certificate data.
+
+User IDs, attributes, subkeys and all their signatures are deduplicated by
+serialized packet body and sorted deterministically. Existing components and
+primary, user ID and subkey revocations survive stale reimports; revocations
+are never undone by newer bindings. Owner signatures must verify with the
+existing accepted-hash policy; signing subkeys also need a valid embedded
+back-signature. Third-party certifications are retained as opaque metadata,
+without introducing trust or designated-revoker support. A forged owner
+signature rejects the entire operation instead of modifying a stored copy.
+
+Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
+newer owner signatures update expiry, including removing it. Primary expiry
+comes from the newest self-signature already made (v6: direct-key signatures;
+v4: direct-key or unrevoked-user self-signatures). A v6 certificate without
+a current, verified direct-key self-signature is broken; removing it cannot
+remove primary expiry. Revoked certificates remain revoked. Equal-time primary
+expiry conflicts use the earliest finite expiry. Subkeys use their newest binding.
+Future-dated renewals are retained but are not yet effective. Expired/revoked
+certificates can be refreshed; their current status is returned in `keys`.
+
+Each input and the output is limited to 1 MiB, 128 components (user IDs,
+attributes and subkeys) and 256 signatures, checked before cryptographic
+verification on each input and again on the union. These limits also bound
+retained opaque metadata. Capabilities advertise `merge_certificates`.
+Only public certificates are merged: applying the resulting certificate to
+secret-key storage and the app's transactional save remains a client task.
+
 ### `dm_pgp_reprotect_secret(secret, old_passphrase, new_passphrase, now_unix)`
 
 Explicitly returns a protected copy of **one** imported secret key. The

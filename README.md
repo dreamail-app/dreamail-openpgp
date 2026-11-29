@@ -52,8 +52,11 @@ rPGP leaves to the application.
 - A user ID revoked by its owner is not listed.
 - Every key revocation is tried against the primary key, whatever issuer it
   names.
-- Expiry is the earliest among the newest self-signature of each bound user
-  ID and the newest direct-key signature.
+- Expiry comes from the newest self-signature already made: direct-key for
+  v6, direct-key or unrevoked-user self-signatures for v4. Equal-time primary
+  expiry conflicts choose the earliest finite expiry.
+- A v6 key without a current, verified direct-key self-signature is `broken`;
+  stripping that signature cannot remove its expiry. Revoked keys stay revoked.
 
 **Signing keys**
 - The primary key signs data only if its newest self-signature carries the

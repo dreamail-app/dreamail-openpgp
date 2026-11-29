@@ -1441,3 +1441,549 @@ fn a_future_binding_beside_the_current_one_does_not_block_signing() {
     )
     .is_ok());
 }
+
+// Certificate refresh uses real owner signatures, including revocation-only updates.
+fn armor(cert: &SignedPublicKey) -> Vec<u8> {
+    cert.to_armored_bytes(ArmorOptions::default()).unwrap()
+}
+fn refresh(stored: &SignedPublicKey, update: &SignedPublicKey, at: SystemTime) -> engine::Import {
+    engine::certificates::merge_certificates(&armor(stored), &armor(update), at).unwrap()
+}
+fn changed_config(
+    sig: &pgp::packet::Signature,
+    created: u32,
+    expiry: Option<u32>,
+) -> pgp::packet::SignatureConfig {
+    let mut config = sig.config().unwrap().clone();
+    config.hashed_subpackets.retain(|p| {
+        !matches!(
+            p.data,
+            SubpacketData::SignatureCreationTime(_) | SubpacketData::KeyExpirationTime(_)
+        )
+    });
+    config.hashed_subpackets.push(
+        pgp::packet::Subpacket::regular(SubpacketData::SignatureCreationTime(
+            pgp::types::Timestamp::from_secs(created),
+        ))
+        .unwrap(),
+    );
+    if let Some(expiry) = expiry {
+        config.hashed_subpackets.push(
+            pgp::packet::Subpacket::regular(SubpacketData::KeyExpirationTime(
+                pgp::types::Duration::from_secs(expiry),
+            ))
+            .unwrap(),
+        );
+    }
+    config.hashed_subpackets = config
+        .hashed_subpackets
+        .into_iter()
+        .map(|p| pgp::packet::Subpacket::regular(p.data).unwrap())
+        .collect();
+    config
+}
+fn renewed(cert: &SignedPublicKey, created: u32, expiry: Option<u32>) -> SignedPublicKey {
+    let mut cert = cert.clone();
+    let key = private(&bob().secret_key);
+    let config = changed_config(&cert.details.direct_signatures[0], created, expiry);
+    cert.details.direct_signatures = vec![config
+        .sign_key(&key.primary_key, &Password::from(PW), &cert.primary_key)
+        .unwrap()];
+    for sub in &mut cert.public_subkeys {
+        let config = changed_config(&sub.signatures[0], created, expiry);
+        sub.signatures = vec![config
+            .sign_subkey_binding(
+                &key.primary_key,
+                &cert.primary_key,
+                &Password::from(PW),
+                &sub.key,
+            )
+            .unwrap()];
+    }
+    cert
+}
+#[test]
+fn certificate_merge_renews_primary_and_subkeys_without_stale_replay_downgrade() {
+    let old = public(&bob().public_key);
+    let update = renewed(&old, 1_800_000_001, Some(2 * DEFAULT_EXPIRY_SECS));
+    let at = now() + Duration::from_secs(u64::from(DEFAULT_EXPIRY_SECS) + 1);
+    assert_eq!(
+        engine::inspect_keys(&armor(&old), at).unwrap()[0].validity,
+        Validity::Expired
+    );
+    let merged = refresh(&old, &update, at);
+    assert_eq!(merged.keys[0].validity, Validity::Valid);
+    assert_eq!(
+        merged.keys[0].expires,
+        Some(1_800_000_000 + u64::from(2 * DEFAULT_EXPIRY_SECS))
+    );
+    assert!(merged.keys[0]
+        .subkeys
+        .iter()
+        .all(|s| s.can_sign_outbound || s.can_encrypt_outbound));
+    assert_eq!(
+        refresh(&public(&merged.armored), &old, at).armored,
+        merged.armored
+    );
+    assert_eq!(refresh(&update, &old, at).armored, merged.armored);
+    assert_eq!(
+        refresh(&public(&merged.armored), &update, at).armored,
+        merged.armored
+    );
+    let signature = sign_detached(
+        b"renewed",
+        &merged.armored,
+        &bob().secret_key,
+        PW,
+        &SigningOptions::default(),
+        at,
+    )
+    .unwrap();
+    assert!(matches!(
+        &engine::verify_detached(b"renewed", &signature, &merged.armored, at).unwrap()[..],
+        [SignatureResult::Good { .. }]
+    ));
+    let opts = EncryptionOptions {
+        schema_version: 1,
+        recipient_fingerprints: vec![bob().key.fingerprint.clone()],
+        sender_fingerprint: bob().key.fingerprint.clone(),
+        encryption_keys: Default::default(),
+    };
+    let (_, encrypted) = encrypt(b"renewed", &merged.armored, &opts, at).unwrap();
+    assert_eq!(
+        &*engine::decrypt(&encrypted, &bob().secret_key, PW, &merged.armored, at)
+            .unwrap()
+            .plaintext,
+        b"renewed"
+    );
+    assert!(!merged.keys[0].has_secret);
+}
+#[test]
+fn certificate_merge_keeps_future_renewal_inactive_and_can_remove_expiry() {
+    let old = public(&bob().public_key);
+    let update = renewed(&old, 1_800_003_600, None);
+    let before = refresh(&old, &update, now());
+    assert_eq!(before.keys[0].expires, bob().key.expires);
+    assert!(before.keys[0]
+        .subkeys
+        .iter()
+        .all(|s| s.expires == bob().key.expires));
+    let after = refresh(&old, &update, now() + Duration::from_secs(3600));
+    assert_eq!(after.keys[0].expires, None);
+    assert!(after.keys[0].subkeys.iter().all(|s| s.expires.is_none()));
+    let conflict = renewed(&old, 1_800_003_600, Some(60));
+    let at = now() + Duration::from_secs(3600);
+    let left = refresh(&public(&after.armored), &conflict, at);
+    let right = refresh(&conflict, &public(&after.armored), at);
+    assert_eq!(left.armored, right.armored);
+    assert_eq!(left.keys[0].validity, Validity::Expired);
+}
+#[test]
+fn certificate_merge_preserves_primary_user_and_subkey_revocations() {
+    let old = public(&bob().public_key);
+    let key = private(&bob().secret_key);
+    let mut revoked = old.clone();
+    let user = &mut revoked.details.users[0];
+    let mut config = changed_config(&user.signatures[0], 1_800_000_001, None);
+    config.typ = SignatureType::CertRevocation;
+    user.signatures = vec![config
+        .sign_certification(
+            &key.primary_key,
+            &revoked.primary_key,
+            &Password::from(PW),
+            pgp::types::Tag::UserId,
+            &user.id,
+        )
+        .unwrap()];
+    for sub in &mut revoked.public_subkeys {
+        let mut config = changed_config(&sub.signatures[0], 1_800_000_001, None);
+        config.typ = SignatureType::SubkeyRevocation;
+        sub.signatures = vec![config
+            .sign_subkey_binding(
+                &key.primary_key,
+                &revoked.primary_key,
+                &Password::from(PW),
+                &sub.key,
+            )
+            .unwrap()];
+    }
+    let at = now() + Duration::from_secs(1);
+    let merged = refresh(&old, &revoked, at);
+    assert!(merged.keys[0].user_ids.is_empty());
+    assert!(merged.keys[0]
+        .subkeys
+        .iter()
+        .all(|s| !s.can_sign_outbound && !s.can_encrypt_outbound));
+    let replay = refresh(&public(&merged.armored), &old, at);
+    assert_eq!(replay.armored, merged.armored);
+    // A primary-only revocation update must work without a user ID/binding.
+    let mut primary_only = public(&bob().revocation);
+    primary_only.details.users.clear();
+    primary_only.details.direct_signatures.clear();
+    primary_only.public_subkeys.clear();
+    let merged = refresh(&public(&merged.armored), &primary_only, at);
+    assert_eq!(merged.keys[0].validity, Validity::Revoked);
+    assert_eq!(
+        refresh(&old, &public(&merged.armored), at).armored,
+        merged.armored
+    );
+}
+#[test]
+fn certificate_merge_adds_subkeys_and_deduplicates_split_listings() {
+    let full = public(&bob().public_key);
+    let mut old = full.clone();
+    old.public_subkeys.truncate(1);
+    let merged = refresh(&old, &full, now());
+    assert_eq!(merged.keys[0].subkeys.len(), 2);
+    let mut split = full.clone();
+    split.public_subkeys.push(split.public_subkeys[0].clone());
+    split.details.users.push(split.details.users[0].clone());
+    assert_eq!(refresh(&split, &old, now()).armored, merged.armored);
+    assert_eq!(public(&merged.armored).public_subkeys.len(), 2);
+}
+#[test]
+fn certificate_merge_refuses_foreign_primary_forgery_and_missing_back_signature() {
+    use engine::certificates::merge_certificates as merge;
+    assert!(matches!(
+        merge(&bob().public_key, &alice().public_key, now()),
+        Err(EngineError::InvalidOptions)
+    ));
+    for secret in [&bob().secret_key, &alice().secret_key] {
+        assert!(matches!(
+            merge(&bob().public_key, secret, now()),
+            Err(EngineError::InvalidOptions)
+        ));
+    }
+    let old = public(&bob().public_key);
+    let mut forged = old.clone();
+    forged.details.users[0].id = public(&alice().public_key).details.users[0].id.clone();
+    assert!(matches!(
+        merge(&armor(&old), &armor(&forged), now()),
+        Err(EngineError::PolicyViolation)
+    ));
+    let mut forged = old.clone();
+    forged.details.revocation_signatures =
+        public(&alice().revocation).details.revocation_signatures;
+    assert!(matches!(
+        merge(&armor(&old), &armor(&forged), now()),
+        Err(EngineError::PolicyViolation)
+    ));
+    let mut forged = old.clone();
+    let key = private(&bob().secret_key);
+    let sub = forged
+        .public_subkeys
+        .iter_mut()
+        .find(|s| s.signatures[0].key_flags().sign())
+        .unwrap();
+    let mut config = changed_config(&sub.signatures[0], 1_800_000_001, None);
+    config
+        .hashed_subpackets
+        .retain(|p| !matches!(p.data, SubpacketData::EmbeddedSignature(_)));
+    config
+        .unhashed_subpackets
+        .retain(|p| !matches!(p.data, SubpacketData::EmbeddedSignature(_)));
+    sub.signatures = vec![config
+        .sign_subkey_binding(
+            &key.primary_key,
+            &forged.primary_key,
+            &Password::from(PW),
+            &sub.key,
+        )
+        .unwrap()];
+    assert!(matches!(
+        merge(&armor(&old), &armor(&forged), now()),
+        Err(EngineError::PolicyViolation)
+    ));
+}
+#[test]
+fn certificate_merge_limits_and_c_abi_are_atomic() {
+    use engine::certificates::*;
+    let old = public(&bob().public_key);
+    let mut many = old.clone();
+    many.details.direct_signatures =
+        vec![many.details.direct_signatures[0].clone(); MAX_MERGE_SIGNATURES];
+    assert!(matches!(
+        merge_certificates(&armor(&old), &armor(&many), now()),
+        Err(EngineError::TooLarge)
+    ));
+    many = old.clone();
+    many.details.users = vec![many.details.users[0].clone(); MAX_MERGE_COMPONENTS];
+    assert!(matches!(
+        merge_certificates(&armor(&old), &armor(&many), now()),
+        Err(EngineError::TooLarge)
+    ));
+    assert!(matches!(
+        merge_certificates(&vec![0; MAX_KEY_INPUT + 1], &armor(&old), now()),
+        Err(EngineError::TooLarge)
+    ));
+    assert!(merge_certificates(&[], &armor(&old), now()).is_err());
+    let two = [bob().public_key.as_slice(), bob().public_key.as_slice()].concat();
+    assert!(matches!(
+        merge_certificates(&two, &armor(&old), now()),
+        Err(EngineError::InvalidOptions)
+    ));
+    unsafe {
+        let input = |b: &[u8]| DMInput {
+            ptr: b.as_ptr(),
+            len: b.len(),
+        };
+        let result = dm_pgp_merge_certificates(
+            input(&bob().public_key),
+            input(&bob().public_key),
+            1_800_000_000,
+        );
+        let json: Value =
+            serde_json::from_slice(std::slice::from_raw_parts(result.json.ptr, result.json.len))
+                .unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["keys"][0]["has_secret"], false);
+        assert_eq!(
+            engine::inspect_keys(
+                std::slice::from_raw_parts(result.data.ptr, result.data.len),
+                now()
+            )
+            .unwrap()[0]
+                .fingerprint,
+            bob().key.fingerprint
+        );
+        dm_pgp_free(result);
+        for bad in [
+            input(&alice().public_key),
+            DMInput {
+                ptr: ptr::null(),
+                len: 1,
+            },
+            DMInput {
+                ptr: ptr::null(),
+                len: MAX_KEY_INPUT + 1,
+            },
+        ] {
+            let result = dm_pgp_merge_certificates(input(&bob().public_key), bad, 1_800_000_000);
+            let json: Value = serde_json::from_slice(std::slice::from_raw_parts(
+                result.json.ptr,
+                result.json.len,
+            ))
+            .unwrap();
+            assert_eq!(json["ok"], false);
+            assert_eq!(result.data.len, 0);
+            dm_pgp_free(result);
+        }
+    }
+    assert!(capabilities()["operations"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("merge_certificates")));
+}
+
+#[test]
+fn certificate_merge_keeps_new_user_ids_and_issuerless_owner_revocations() {
+    let mut old = public(&bob().public_key);
+    let mut update = old.clone();
+    let key = unprotected(bob());
+    let mut new_user = public(&alice().public_key).details.users.remove(0);
+    let config = changed_config(&old.details.users[0].signatures[0], 1_800_000_001, None);
+    new_user.signatures = vec![config
+        .sign_certification(
+            &key.primary_key,
+            &old.primary_key,
+            &Password::empty(),
+            pgp::types::Tag::UserId,
+            &new_user.id,
+        )
+        .unwrap()];
+    update.details.users = vec![new_user.clone()];
+    update.public_subkeys.clear();
+    let merged = refresh(&old, &update, now() + Duration::from_secs(1));
+    assert_eq!(merged.keys[0].user_ids.len(), 2);
+    assert_eq!(merged.keys[0].subkeys.len(), 2);
+    old = public(&merged.armored);
+    let mut config = changed_config(&new_user.signatures[0], 1_800_000_002, None);
+    config.typ = SignatureType::CertRevocation;
+    config.hashed_subpackets.retain(|p| {
+        !matches!(
+            p.data,
+            SubpacketData::IssuerFingerprint(_) | SubpacketData::IssuerKeyId(_)
+        )
+    });
+    config.unhashed_subpackets.clear();
+    new_user.signatures = vec![config
+        .sign_certification(
+            &key.primary_key,
+            &old.primary_key,
+            &Password::empty(),
+            pgp::types::Tag::UserId,
+            &new_user.id,
+        )
+        .unwrap()];
+    update.details.users = vec![new_user];
+    let revoked = refresh(&old, &update, now() + Duration::from_secs(2));
+    assert_eq!(
+        revoked.keys[0].user_ids,
+        vec!["Bob <bob@example.org>".to_string()]
+    );
+    assert_eq!(
+        refresh(
+            &public(&revoked.armored),
+            &old,
+            now() + Duration::from_secs(2)
+        )
+        .keys,
+        revoked.keys
+    );
+}
+
+#[test]
+fn certificate_merge_preserves_attributes_and_bounds_union_output() {
+    use engine::certificates::merge_certificates as merge;
+    let key = unprotected(bob());
+    let mut old = public(&bob().public_key);
+    let mut update = old.clone();
+    let attribute = |byte, size| {
+        let attr = pgp::packet::UserAttribute::new_image(vec![byte; size].into()).unwrap();
+        let config = changed_config(&old.details.users[0].signatures[0], 1_800_000_000, None);
+        let sig = config
+            .sign_certification(
+                &key.primary_key,
+                &old.primary_key,
+                &Password::empty(),
+                pgp::types::Tag::UserAttribute,
+                &attr,
+            )
+            .unwrap();
+        pgp::types::SignedUserAttribute {
+            attr,
+            signatures: vec![sig],
+        }
+    };
+    let a = attribute(1, 600_000);
+    let b = attribute(2, 600_000);
+    old.details.user_attributes = vec![a.clone()];
+    update.details.user_attributes = vec![a];
+    let merged = refresh(&old, &update, now());
+    assert_eq!(public(&merged.armored).details.user_attributes.len(), 1);
+    assert_eq!(
+        refresh(&public(&merged.armored), &update, now()).armored,
+        merged.armored
+    );
+    update.details.user_attributes = vec![b];
+    assert!(armor(&old).len() < MAX_KEY_INPUT && armor(&update).len() < MAX_KEY_INPUT);
+    assert!(matches!(
+        merge(&armor(&old), &armor(&update), now()),
+        Err(EngineError::TooLarge)
+    ));
+    // Two individually allowed signature histories may exceed the union budget.
+    old = public(&bob().public_key);
+    update = old.clone();
+    for index in 0..130 {
+        let config = changed_config(
+            &old.details.direct_signatures[0],
+            1_800_000_001 + index,
+            None,
+        );
+        let sig = config
+            .sign_key(&key.primary_key, &Password::empty(), &old.primary_key)
+            .unwrap();
+        if index % 2 == 0 {
+            old.details.direct_signatures.push(sig);
+        } else {
+            update.details.direct_signatures.push(sig);
+        }
+    }
+    // 130 new signatures fit; extending both histories beyond 256 does not.
+    assert!(merge(&armor(&old), &armor(&update), now()).is_ok());
+    for index in 130..260 {
+        let config = changed_config(
+            &old.details.direct_signatures[0],
+            1_800_000_001 + index,
+            None,
+        );
+        let sig = config
+            .sign_key(&key.primary_key, &Password::empty(), &old.primary_key)
+            .unwrap();
+        if index % 2 == 0 {
+            old.details.direct_signatures.push(sig);
+        } else {
+            update.details.direct_signatures.push(sig);
+        }
+    }
+    assert!(matches!(
+        merge(&armor(&old), &armor(&update), now()),
+        Err(EngineError::TooLarge)
+    ));
+}
+
+#[test]
+fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
+    use engine::certificates::merge_certificates as merge;
+    for material in [alice(), bob()] {
+        let key = unprotected(material);
+        let mut cert = public(&material.public_key);
+        let config = changed_config(&cert.details.direct_signatures[0], 1_800_000_000, Some(60));
+        cert.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        let early = now() + Duration::from_secs(1);
+        let late = now() + Duration::from_secs(61);
+        let signature = sign_detached(
+            b"expiry",
+            &armor(&cert),
+            &material.secret_key,
+            PW,
+            &SigningOptions::default(),
+            early,
+        )
+        .unwrap();
+        assert!(matches!(
+            &engine::verify_detached(b"expiry", &signature, &armor(&cert), early).unwrap()[..],
+            [SignatureResult::Good { .. }]
+        ));
+        assert!(
+            matches!(&engine::verify_detached(b"expiry", &signature, &armor(&cert), late).unwrap()[..],
+            [SignatureResult::KeyNotValid { signer }] if signer.validity == Validity::Expired)
+        );
+
+        let mut stripped = cert.clone();
+        stripped.details.direct_signatures.clear();
+        let mut future = cert.clone();
+        let config = changed_config(&cert.details.direct_signatures[0], 1_800_001_000, None);
+        future.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        let mut expired = cert.clone();
+        let mut config = changed_config(&cert.details.direct_signatures[0], 1_800_000_000, None);
+        config.hashed_subpackets.push(
+            pgp::packet::Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                pgp::types::Duration::from_secs(30),
+            ))
+            .unwrap(),
+        );
+        expired.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        for bad in [&stripped, &future, &expired] {
+            let bytes = armor(bad);
+            assert_eq!(
+                engine::inspect_keys(&bytes, late).unwrap()[0].validity,
+                Validity::Broken
+            );
+            assert!(engine::import_public(&bytes, late).is_err());
+            assert!(matches!(
+                &engine::verify_detached(b"expiry", &signature, &bytes, late).unwrap()[..],
+                [SignatureResult::Bad]
+            ));
+            assert!(matches!(
+                merge(&bytes, &bytes, late),
+                Err(EngineError::PolicyViolation)
+            ));
+        }
+        // A partial update may omit direct signatures when the stored copy has them.
+        let restored = merge(&armor(&stripped), &armor(&cert), late).unwrap();
+        assert_eq!(restored.keys[0].validity, Validity::Expired);
+        let mut revoked = public(&material.revocation);
+        revoked.details.direct_signatures.clear();
+        assert_eq!(
+            engine::inspect_keys(&armor(&revoked), late).unwrap()[0].validity,
+            Validity::Revoked
+        );
+    }
+}

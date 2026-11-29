@@ -63,6 +63,9 @@ typedef struct {
 
 DMResult dm_pgp_capabilities(void);
 DMKeyMaterialResult dm_pgp_generate_key(DMInput options, DMInput passphrase, int64_t now_unix);
+// Union of two public certificates for the same primary key; preserves revocations.
+// Returns keys in JSON and public armor in data; free with dm_pgp_free.
+DMResult dm_pgp_merge_certificates(DMInput stored, DMInput update, int64_t now_unix);
 // Explicit protected copy of one secret key; original/storage untouched.
 // Returns keys in JSON and protected armor in data; free with dm_pgp_free.
 DMResult dm_pgp_reprotect_secret(DMInput secret, DMInput old_passphrase,

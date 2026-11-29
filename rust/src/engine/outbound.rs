@@ -111,7 +111,7 @@ pub fn capabilities() -> serde_json::Value {
         "client_defaults": {"sign":false, "encrypt":false, "sign_when_encrypting":true,
             "encrypt_to_self":true, "attach_public_key":false, "publish_public_key":false,
             "format":"pgp_mime", "passphrase_cache_secs":300},
-        "operations": ["generate_key", "reprotect_secret", "sign_detached", "plan_encryption", "encrypt", "sign_encrypt"]})
+        "operations": ["generate_key", "merge_certificates", "reprotect_secret", "sign_detached", "plan_encryption", "encrypt", "sign_encrypt"]})
 }
 
 pub fn options<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, EngineError> {
@@ -1025,6 +1025,7 @@ pub(super) fn inspect_subkeys(
                 .iter()
                 .filter(|s| {
                     s.typ() == Some(SignatureType::SubkeyBinding)
+                        && created(s) <= now_secs(now)
                         && self_hash_ok(s)
                         && s.verify_subkey_binding(&cert.primary_key, &sub.key).is_ok()
                 })
