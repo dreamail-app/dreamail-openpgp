@@ -269,6 +269,19 @@ fn a_revoked_key_signs_nothing_valid() {
     let msg = encrypt(&alice, Some(&alice), true, b"from the thief");
     let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &armored, now()).unwrap();
     assert!(key_not_valid(&out.signatures), "{:?}", out.signatures);
+
+    // The revoked copy also broken (a self-signature copied onto another
+    // user ID): it still decides over the stale copy, never Good.
+    let mut broken = cert.clone();
+    let mut extra = broken.details.users[0].clone();
+    extra.id = pgp::packet::UserId::from_str(Default::default(), "Mallory <m@example.net>").unwrap();
+    broken.details.users.push(extra);
+    let broken = armor_public(&broken);
+    let certs = [broken.clone(), public_armor(&alice)].concat();
+    let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+    assert!(!matches!(&result[..], [SignatureResult::Good { .. }]), "{result:?}");
+    let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &broken, now()).unwrap();
+    assert!(!matches!(&out.signatures[..], [SignatureResult::Good { .. }]), "{:?}", out.signatures);
 }
 
 /// Expiry comes from the newest self-signature of each bound user ID.
@@ -1420,8 +1433,8 @@ fn a_broken_certificate_around_anothers_key_decides_nothing() {
     let sig = subkey_sig(&alice, data);
     let body = alice.to_public_key().public_subkeys[1].key.to_bytes().unwrap();
     let hostile = [packet(6, &body), packet(13, b"Mallory <m@example.net>")].concat();
-    assert!(!matches!(&engine::verify_detached(data, &sig, &hostile, now()).unwrap()[..],
-                      [SignatureResult::Good { .. }]));
+    assert!(matches!(&engine::verify_detached(data, &sig, &hostile, now()).unwrap()[..],
+                     [SignatureResult::Bad]));
     let alice_binary = alice.to_public_key().to_bytes().unwrap();
     let certs = [hostile, alice_binary].concat();
     let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();

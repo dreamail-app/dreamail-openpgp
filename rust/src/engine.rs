@@ -319,6 +319,8 @@ struct Issuers {
 
 /// More issuer subpackets than any real signature carries.
 const MAX_ISSUERS: usize = 8;
+/// Keys a signature is tried against before it is `Bad`.
+const MAX_VERIFY_ATTEMPTS: usize = 4;
 
 impl Issuers {
     fn of(sig: &Signature) -> Option<Self> {
@@ -394,6 +396,7 @@ struct Cert<'a> {
     /// every direct-key signature: the newest one in force at the time of a
     /// check says whether the primary key may sign data.
     grants: Vec<&'a Signature>,
+    fingerprint: pgp::types::Fingerprint,
 }
 
 impl<'a> Cert<'a> {
@@ -410,7 +413,8 @@ impl<'a> Cert<'a> {
     /// - Ed448/X448 primary keys are `Unsupported`.
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
-                              expires: None, grants: Vec::new() };
+                              expires: None, grants: Vec::new(),
+                              fingerprint: cert.primary_key.fingerprint() };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
@@ -610,19 +614,32 @@ fn check_signature(
     // compete, and the caller's order (its current copy first) decides.
     let Some(issuers) = Issuers::of(sig) else { return SignatureResult::Bad };
     let mut issuer_known = false;
+    // Each attempt hashes the whole signed data: a signature naming many
+    // keys must not multiply that. Two copies of one key cost two.
+    let mut attempts = 0;
     for cert in certs {
         let candidates = cert.candidates(&issuers, now);
         if candidates.is_empty() {
             continue;
         }
         issuer_known = true;
-        // A broken certificate decides nothing: anyone can build one around
-        // another's key packet (say, Alice's subkey re-tagged as a primary).
-        if cert.validity == Validity::Broken {
+        // A broken certificate around another's key packet (say, Alice's
+        // subkey re-tagged as a primary) decides nothing. A broken copy of a
+        // key given more than once still decides: it may hold the revocation
+        // a later copy lacks.
+        if cert.validity == Validity::Broken
+            && certs.iter().filter(|c| c.fingerprint == cert.fingerprint).count() < 2
+        {
             continue;
         }
-        if let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) {
-            return judge(sig, cert, &candidate, now);
+        for candidate in candidates {
+            attempts += 1;
+            if attempts > MAX_VERIFY_ATTEMPTS {
+                return SignatureResult::Bad;
+            }
+            if verify(candidate.key) {
+                return judge(sig, cert, &candidate, now);
+            }
         }
     }
     if issuer_known {
