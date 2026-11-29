@@ -279,9 +279,9 @@ fn a_revoked_key_signs_nothing_valid() {
     let broken = armor_public(&broken);
     let certs = [broken.clone(), public_armor(&alice)].concat();
     let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
-    assert!(!matches!(&result[..], [SignatureResult::Good { .. }]), "{result:?}");
+    assert!(matches!(&result[..], [SignatureResult::Bad]), "{result:?}");
     let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &broken, now()).unwrap();
-    assert!(!matches!(&out.signatures[..], [SignatureResult::Good { .. }]), "{:?}", out.signatures);
+    assert!(matches!(&out.signatures[..], [SignatureResult::Bad]), "{:?}", out.signatures);
 }
 
 /// Expiry comes from the newest self-signature of each bound user ID.
@@ -1436,10 +1436,13 @@ fn a_broken_certificate_around_anothers_key_decides_nothing() {
     assert!(matches!(&engine::verify_detached(data, &sig, &hostile, now()).unwrap()[..],
                      [SignatureResult::Bad]));
     let alice_binary = alice.to_public_key().to_bytes().unwrap();
-    let certs = [hostile, alice_binary].concat();
-    let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
-    assert!(matches!(&result[..], [SignatureResult::Good { signer }]
-        if signer.user_ids == ["Alice <alice@example.org>"]), "{result:?}");
+    // Also when the hostile certificate is given twice.
+    for certs in [[hostile.clone(), alice_binary.clone()].concat(),
+                  [hostile.clone(), hostile, alice_binary].concat()] {
+        let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+        assert!(matches!(&result[..], [SignatureResult::Good { signer }]
+            if signer.user_ids == ["Alice <alice@example.org>"]), "{result:?}");
+    }
 }
 
 /// A signature naming more issuers than any real one is refused before it
@@ -1465,5 +1468,32 @@ fn a_signature_with_too_many_issuers_is_bad() {
     let certs = public_armor(&alice);
     assert!(good_signer(&engine::verify_detached(data, &sign(7), &certs, now()).unwrap()));
     assert!(matches!(&engine::verify_detached(data, &sign(8), &certs, now()).unwrap()[..],
+                     [SignatureResult::Bad]));
+}
+
+/// A signature is tried against at most four keys: naming four other keys
+/// listed first uses them up.
+#[test]
+fn verification_attempts_per_signature_are_capped() {
+    use pgp::composed::SubpacketConfig;
+    let alice = generate("Alice <alice@example.org>", None);
+    let others: Vec<_> = (0..4).map(|i| generate(&format!("Other {i} <o{i}@example.net>"), None)).collect();
+    let data = b"payload";
+    let mut unhashed = vec![
+        Subpacket::regular(SubpacketData::IssuerFingerprint(alice.primary_key.fingerprint())).unwrap()];
+    for other in &others {
+        unhashed.push(Subpacket::regular(SubpacketData::IssuerFingerprint(other.primary_key.fingerprint())).unwrap());
+    }
+    let hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    let sig = armor_sig(DetachedSignature::sign_binary_data_with_subpackets(
+        thread_rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
+        SubpacketConfig::UserDefined { hashed, unhashed })
+        .unwrap()
+        .signature);
+    let others: Vec<u8> = others.iter().flat_map(public_armor).collect();
+    let first = [public_armor(&alice), others.clone()].concat();
+    assert!(good_signer(&engine::verify_detached(data, &sig, &first, now()).unwrap()));
+    let last = [others, public_armor(&alice)].concat();
+    assert!(matches!(&engine::verify_detached(data, &sig, &last, now()).unwrap()[..],
                      [SignatureResult::Bad]));
 }

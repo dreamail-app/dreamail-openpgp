@@ -397,6 +397,8 @@ struct Cert<'a> {
     /// check says whether the primary key may sign data.
     grants: Vec<&'a Signature>,
     fingerprint: pgp::types::Fingerprint,
+    /// Another copy of this primary key in the same list is not broken.
+    sound_copy: bool,
 }
 
 impl<'a> Cert<'a> {
@@ -414,7 +416,7 @@ impl<'a> Cert<'a> {
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
                               expires: None, grants: Vec::new(),
-                              fingerprint: cert.primary_key.fingerprint() };
+                              fingerprint: cert.primary_key.fingerprint(), sound_copy: false };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
@@ -487,7 +489,7 @@ impl<'a> Cert<'a> {
             algorithm: outbound::algorithm_name(self.cert.primary_key.algorithm()),
             version: self.cert.primary_key.version().into(),
             subkeys: outbound::inspect_subkeys(self.cert, now),
-            fingerprint: hex(self.cert.primary_key.fingerprint().as_bytes()),
+            fingerprint: hex(self.fingerprint.as_bytes()),
             user_ids: self.users.iter()
                 .filter(|(_, revoked)| !revoked)
                 .filter_map(|(u, _)| u.id.as_str().map(str::to_owned))
@@ -625,10 +627,10 @@ fn check_signature(
         issuer_known = true;
         // A broken certificate around another's key packet (say, Alice's
         // subkey re-tagged as a primary) decides nothing. A broken copy of a
-        // key given more than once still decides: it may hold the revocation
-        // a later copy lacks.
+        // key that also has a sound copy still decides: it may hold the
+        // revocation the sound copy lacks.
         if cert.validity == Validity::Broken
-            && certs.iter().filter(|c| c.fingerprint == cert.fingerprint).count() < 2
+            && !cert.sound_copy
         {
             continue;
         }
@@ -689,6 +691,21 @@ fn capped<T: PartialEq>(items: Vec<T>) -> Result<Vec<T>, EngineError> {
     Ok(out)
 }
 
+/// Certificates as the signature checks see them, each knowing whether a
+/// sound copy of its primary key is also in the list (computed once).
+fn cert_list(public: &[SignedPublicKey]) -> Vec<Cert<'_>> {
+    let mut certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
+    let sound: std::collections::HashSet<Vec<u8>> = certs
+        .iter()
+        .filter(|c| c.validity != Validity::Broken)
+        .map(|c| c.fingerprint.as_bytes().to_vec())
+        .collect();
+    for cert in &mut certs {
+        cert.sound_copy = sound.contains(cert.fingerprint.as_bytes());
+    }
+    certs
+}
+
 fn parse_certs(certs: &[u8]) -> Result<Vec<SignedPublicKey>, EngineError> {
     let (public, secret) = read_keys(certs)?;
     Ok(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect())
@@ -705,7 +722,7 @@ pub fn verify_detached(
     check_size(data)?;
     check_size(signature)?;
     let certs = parse_certs(certs)?;
-    let certs: Vec<Cert<'_>> = certs.iter().map(Cert::new).collect();
+    let certs = cert_list(&certs);
     let sigs: Vec<DetachedSignature> = if looks_armored(signature) {
         // Several armored blocks may follow one another.
         let text = String::from_utf8_lossy(signature);
@@ -750,7 +767,7 @@ pub fn verify_detached(
 pub fn verify_cleartext(message: &[u8], certs: &[u8], now: SystemTime) -> Result<Cleartext, EngineError> {
     check_size(message)?;
     let certs = parse_certs(certs)?;
-    let certs: Vec<Cert<'_>> = certs.iter().map(Cert::new).collect();
+    let certs = cert_list(&certs);
     let (msg, _) = CleartextSignedMessage::from_armor(Cursor::new(message))
         .map_err(|_| EngineError::Malformed)?;
     let text = msg.signed_text();
@@ -781,7 +798,7 @@ pub fn decrypt(
     }
     let mut public = parse_certs(certs)?;
     public.extend(secrets.iter().map(|k| k.to_public_key()));
-    let certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
+    let certs = cert_list(&public);
 
     let source = BufReader::new(Cursor::new(message));
     let parsed = if looks_armored(message) {
