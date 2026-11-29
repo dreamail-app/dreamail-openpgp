@@ -362,10 +362,10 @@ struct Cert<'a> {
     users: Vec<(&'a pgp::types::SignedUser, bool)>,
     validity: Validity,
     expires: Option<u64>,
-    /// The primary key may sign data (sign flag in its newest self-signature).
-    primary_signs: bool,
-    /// That newest self-signature, whose own time limits the grant.
-    primary_grant: Option<&'a Signature>,
+    /// Every verified self-signature of a bound, unrevoked user ID, and
+    /// every direct-key signature: the newest one in force at the time of a
+    /// check says whether the primary key may sign data.
+    grants: Vec<&'a Signature>,
 }
 
 impl<'a> Cert<'a> {
@@ -382,7 +382,7 @@ impl<'a> Cert<'a> {
     /// - Ed448/X448 primary keys are `Unsupported`.
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
-                              expires: None, primary_signs: false, primary_grant: None };
+                              expires: None, grants: Vec::new() };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
@@ -390,7 +390,7 @@ impl<'a> Cert<'a> {
         let primary = &cert.primary_key;
         let mut newest: Vec<&Signature> = Vec::new();
         for user in &cert.details.users {
-            let mut bound: Option<&Signature> = None;
+            let mut certifications: Vec<&Signature> = Vec::new();
             let mut revoked = false;
             for sig in user.signatures.iter().filter(|s| issued_by(s, primary)) {
                 if !self_hash_ok(sig)
@@ -400,14 +400,15 @@ impl<'a> Cert<'a> {
                 }
                 if sig.typ() == Some(SignatureType::CertRevocation) {
                     revoked = true;
-                } else if bound.is_none_or(|b| created(sig) > created(b)) {
-                    bound = Some(sig);
+                } else {
+                    certifications.push(sig);
                 }
             }
-            if let Some(binding) = bound {
+            if let Some(binding) = certifications.iter().copied().max_by_key(|s| created(s)) {
                 this.users.push((user, revoked));
                 if !revoked {
                     newest.push(binding);
+                    this.grants.extend(certifications);
                 }
             }
         }
@@ -419,6 +420,7 @@ impl<'a> Cert<'a> {
             if !self_hash_ok(sig) || sig.verify_key(primary).is_err() {
                 return this;
             }
+            this.grants.push(sig);
             if newest_direct.is_none_or(|d| created(sig) > created(d)) {
                 newest_direct = Some(sig);
             }
@@ -433,9 +435,6 @@ impl<'a> Cert<'a> {
             .filter(|d| *d != 0)
             .map(|d| key_created + d)
             .min();
-        // The newest self-signature overall carries the current key flags.
-        this.primary_grant = newest.iter().copied().max_by_key(|s| created(s));
-        this.primary_signs = this.primary_grant.is_some_and(|s| s.key_flags().sign());
         // Every revocation is tried against the primary key, whatever issuer
         // it names (an issuer subpacket is not authenticated).
         let revoked = cert.details.revocation_signatures.iter()
@@ -480,7 +479,14 @@ impl<'a> Cert<'a> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
         if issued_by(sig, primary) {
-            let usable = self.primary_signs && self.primary_grant.is_some_and(|g| current(g, now));
+            // The newest self-signature already made carries the current key
+            // flags; one dated beyond the clock skew is not yet in effect.
+            let usable = self
+                .grants
+                .iter()
+                .filter(|g| created(g) <= now_secs(now) + CLOCK_SKEW_SECS)
+                .max_by_key(|g| created(g))
+                .is_some_and(|g| g.key_flags().sign() && in_force(g, now, CLOCK_SKEW_SECS));
             out.push(Candidate { key: SigningKey::Primary(primary), usable });
         }
         for sub in &self.cert.public_subkeys {
@@ -495,8 +501,10 @@ impl<'a> Cert<'a> {
                 }
                 match s.typ() {
                     Some(SignatureType::SubkeyRevocation) => revoked = true,
+                    // A binding dated beyond the clock skew is not yet in effect.
                     Some(SignatureType::SubkeyBinding)
-                        if newest.is_none_or(|n| created(s) > created(n)) => newest = Some(s),
+                        if created(s) <= now_secs(now) + CLOCK_SKEW_SECS
+                            && newest.is_none_or(|n| created(s) > created(n)) => newest = Some(s),
                     _ => {}
                 }
             }
@@ -513,19 +521,21 @@ impl<'a> Cert<'a> {
                 .map(|d| u64::from(d.as_secs()))
                 .filter(|d| *d != 0)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
-            let usable = binding.key_flags().sign() && !revoked && !expired && current(binding, now);
+            let usable = binding.key_flags().sign() && !revoked && !expired
+                && in_force(binding, now, CLOCK_SKEW_SECS);
             out.push(Candidate { key: SigningKey::Subkey(&sub.key), usable });
         }
         out
     }
 }
 
-/// A self-signature or binding is in force at `now`: made no later than
-/// the clock skew allows, and its own expiry (if any) not passed.
-fn current(sig: &Signature, now: SystemTime) -> bool {
+/// A signature is in force at `now`: it has a creation time, no later than
+/// `skew` seconds ahead, and its own expiry (if any) has not passed.
+fn in_force(sig: &Signature, now: SystemTime, skew: u64) -> bool {
     let made = created(sig);
     let now_s = now_secs(now);
-    made <= now_s + CLOCK_SKEW_SECS
+    made > 0
+        && made <= now_s + skew
         && !sig
             .signature_expiration_time()
             .map(|d| u64::from(d.as_secs()))
@@ -785,9 +795,11 @@ fn unpack<'a>(message: Message<'a>, tripped: &Arc<AtomicBool>, depth: u8) -> pgp
             left.store(MAX_PLAINTEXT + MAX_PRELUDE, Ordering::Relaxed);
             unpack(inner, tripped, depth - 1)
         }
-        Message::Signed { mut reader, is_nested } if depth > 0 => {
+        // Signed layers sit between compressed ones, so only those count
+        // towards `depth`.
+        Message::Signed { mut reader, is_nested } => {
             let inner = std::mem::replace(reader.get_mut(), placeholder()?);
-            *reader.get_mut() = unpack(inner, tripped, depth - 1)?;
+            *reader.get_mut() = unpack(inner, tripped, depth)?;
             Ok(Message::Signed { reader, is_nested })
         }
         other => Ok(other),

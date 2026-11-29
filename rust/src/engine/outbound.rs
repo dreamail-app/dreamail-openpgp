@@ -163,12 +163,7 @@ fn strong_hash(sig: &Signature) -> bool {
     )
 }
 fn signature_current(sig: &Signature, now: SystemTime) -> bool {
-    let made = created(sig);
-    made > 0
-        && made <= now_secs(now)
-        && !sig
-            .signature_expiration_time()
-            .is_some_and(|d| d.as_secs() != 0 && now_secs(now) >= made + u64::from(d.as_secs()))
+    in_force(sig, now, 0)
 }
 fn subpackets(key: &impl KeyDetails, now: Timestamp) -> Result<Vec<Subpacket>, EngineError> {
     [

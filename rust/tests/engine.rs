@@ -1076,22 +1076,31 @@ fn an_expired_or_future_subkey_binding_does_not_grant_signing() {
     let alice = make(Spec { signing_subkey: true, ..Default::default() });
     let data = b"payload";
     let sig = subkey_sig(&alice, data);
-    let with_binding = |created: Timestamp, extra: Vec<SubpacketData>| {
+    let with_binding = |created: Timestamp, extra: Vec<SubpacketData>, keep: bool| {
         let mut cert = alice.to_public_key();
         let original = cert.public_subkeys[1].signatures[0].config().unwrap().clone();
         let binding = retimed(&original, created, extra)
             .sign_subkey_binding(&alice.primary_key, &cert.primary_key, &Password::empty(),
                                  &cert.public_subkeys[1].key)
             .unwrap();
-        cert.public_subkeys[1].signatures = vec![binding];
+        if !keep {
+            cert.public_subkeys[1].signatures.clear();
+        }
+        cert.public_subkeys[1].signatures.push(binding);
         armor_public(&cert)
     };
-    let expiring = with_binding(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))]);
+    let expiring = with_binding(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))], false);
     assert!(good_signer(&engine::verify_detached(data, &sig, &expiring, now()).unwrap()));
     assert!(key_not_valid(&engine::verify_detached(data, &sig, &expiring, later(2)).unwrap()));
-    let future = with_binding(ts(86_400), vec![]);
-    assert!(key_not_valid(&engine::verify_detached(data, &sig, &future, now()).unwrap()));
+    // A binding not yet in effect binds nothing yet.
+    let future = with_binding(ts(86_400), vec![], false);
+    assert!(matches!(&engine::verify_detached(data, &sig, &future, now()).unwrap()[..],
+                     [SignatureResult::UnknownKey { .. }]));
     assert!(good_signer(&engine::verify_detached(data, &sig, &future, later(2)).unwrap()));
+    // A future binding beside the current one (a fast clock): the current
+    // one still governs.
+    let fast = with_binding(ts(3600), vec![], true);
+    assert!(good_signer(&engine::verify_detached(data, &sig, &fast, now()).unwrap()));
 }
 
 /// The same for the self-signature that lets the primary key sign.
@@ -1100,21 +1109,44 @@ fn an_expired_or_future_self_signature_does_not_grant_signing() {
     let alice = generate("Alice <alice@example.org>", None);
     let data = b"payload";
     let sig = detached(&alice, "", data);
-    let with_self_sig = |created: Timestamp, extra: Vec<SubpacketData>| {
+    let with_self_sig = |created: Timestamp, extra: Vec<SubpacketData>, keep: bool| {
         let mut cert = alice.to_public_key();
         let original = cert.details.users[0].signatures[0].config().unwrap().clone();
         let binding = retimed(&original, created, extra)
             .sign_certification(&alice.primary_key, &cert.primary_key, &Password::empty(),
                                 Tag::UserId, &cert.details.users[0].id)
             .unwrap();
-        cert.details.users[0].signatures = vec![binding];
+        if !keep {
+            cert.details.users[0].signatures.clear();
+        }
+        cert.details.users[0].signatures.push(binding);
         armor_public(&cert)
     };
-    let expiring = with_self_sig(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))]);
+    let expiring = with_self_sig(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))], false);
     assert!(good_signer(&engine::verify_detached(data, &sig, &expiring, now()).unwrap()));
     assert!(key_not_valid(&engine::verify_detached(data, &sig, &expiring, later(2)).unwrap()));
-    let future = with_self_sig(ts(86_400), vec![]);
+    let future = with_self_sig(ts(86_400), vec![], false);
     assert!(key_not_valid(&engine::verify_detached(data, &sig, &future, now()).unwrap()));
+    // A future self-signature beside the current one: the current one governs.
+    let fast = with_self_sig(ts(3600), vec![], true);
+    assert!(good_signer(&engine::verify_detached(data, &sig, &fast, now()).unwrap()));
+}
+
+/// GnuPG's own signing subkey (with its back-signature) is still accepted.
+#[test]
+fn a_gnupg_signing_subkey_signs() {
+    let gpg = Gpg::new();
+    let (_, _) = gpg.generate("Alice <alice@example.org>");
+    let listing = String::from_utf8(gpg.run(&["--with-colons", "--list-keys", "alice@example.org"], b"")).unwrap();
+    let primary = listing.lines().find(|l| l.starts_with("fpr:")).unwrap().split(':').nth(9).unwrap().to_owned();
+    gpg.run(&["--quick-add-key", &primary, "ed25519", "sign", "never"], b"");
+    let listing = String::from_utf8(gpg.run(&["--with-colons", "--list-keys", "alice@example.org"], b"")).unwrap();
+    let sub = listing.lines().rfind(|l| l.starts_with("fpr:")).unwrap().split(':').nth(9).unwrap().to_owned();
+    assert_ne!(sub, primary);
+    let data = b"signed by a GnuPG subkey";
+    let sig = gpg.run(&["--armor", "--detach-sign", "--local-user", &format!("{sub}!")], data);
+    let public = gpg.run(&["--armor", "--export", "alice@example.org"], b"");
+    assert!(good_signer(&engine::verify_detached(data, &sig, &public, now()).unwrap()));
 }
 
 // MARK: - Signature budget inside encrypted content
@@ -1144,8 +1176,7 @@ fn many_signatures(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: u
 /// The same, with `outer` signature packets ahead of the compressed layer.
 fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: usize,
                          compressed: bool, outer: usize) -> Vec<u8> {
-    use pgp::{packet::{LiteralData, PacketTrait, PublicKeyEncryptedSessionKey,
-                      SymEncryptedProtectedData}};
+    use pgp::packet::{LiteralData, PacketTrait};
     let mut rng = thread_rng();
     let text = b"hello";
     let mut one = Vec::new();
@@ -1165,6 +1196,13 @@ fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatu
         body.extend(stored_deflate(&inner));
         inner = [one.repeat(outer), packet(8, &body)].concat();
     }
+    encrypted_to(to, &inner)
+}
+
+/// `inner` packets in SEIPD v1 to `to`.
+fn encrypted_to(to: &SignedSecretKey, inner: &[u8]) -> Vec<u8> {
+    use pgp::packet::{PacketTrait, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData};
+    let mut rng = thread_rng();
     let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let public = to.to_public_key();
     let mut out = Vec::new();
@@ -1174,7 +1212,7 @@ fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatu
         .unwrap()
         .to_writer_with_header(&mut out)
         .unwrap();
-    SymEncryptedProtectedData::encrypt_seipdv1(&mut rng, SymmetricKeyAlgorithm::AES256, &key, &inner)
+    SymEncryptedProtectedData::encrypt_seipdv1(&mut rng, SymmetricKeyAlgorithm::AES256, &key, inner)
         .unwrap()
         .to_writer_with_header(&mut out)
         .unwrap();
@@ -1201,4 +1239,27 @@ fn signature_metadata_inside_encrypted_content_is_bounded() {
     assert!(good_signer(&ok), "{ok:?}");
     let flood = many_signatures_under(&bob, &alice, 40_000, true, 1);
     assert_eq!(decrypt(&flood), Err(EngineError::TooLarge));
+}
+
+/// Signed and compressed three times over: the text comes back, not
+/// compressed bytes (signed layers do not use up the nesting depth).
+#[test]
+fn signed_and_compressed_layers_nest() {
+    use pgp::packet::{LiteralData, PacketTrait};
+    let alice = generate("Alice <alice@example.org>", None);
+    let bob = generate("Bob <bob@example.net>", None);
+    let mut sig = Vec::new();
+    DetachedSignature::sign_binary_data(thread_rng(), &alice.primary_key, &Password::empty(),
+                                        HashAlgorithm::Sha256, &b"hello"[..])
+        .unwrap()
+        .signature
+        .to_writer_with_header(&mut sig)
+        .unwrap();
+    let mut inner = Vec::new();
+    LiteralData::from_bytes("", b"hello".to_vec().into()).unwrap().to_writer_with_header(&mut inner).unwrap();
+    for _ in 0..3 {
+        inner = [sig.clone(), packet(8, &[&[1u8][..], &stored_deflate(&inner)].concat())].concat();
+    }
+    let out = engine::decrypt(&encrypted_to(&bob, &inner), &secret_armor(&bob), b"", b"", now()).unwrap();
+    assert_eq!(out.plaintext.as_slice(), b"hello");
 }
