@@ -259,6 +259,18 @@ fn a_revoked_key_signs_nothing_valid() {
     let data = b"payload";
     let result = engine::verify_detached(data, &detached(&alice, "", data), &armored, now()).unwrap();
     assert!(key_not_valid(&result), "{result:?}");
+
+    // A stale, unrevoked copy of the same key beside it, in either order,
+    // or as the secret key used to decrypt: still not Good.
+    let sig = detached(&alice, "", data);
+    for certs in [[armored.clone(), public_armor(&alice)].concat(),
+                  [public_armor(&alice), armored.clone()].concat()] {
+        let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+        assert!(key_not_valid(&result), "{result:?}");
+    }
+    let msg = encrypt(&alice, Some(&alice), true, b"from the thief");
+    let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &armored, now()).unwrap();
+    assert!(key_not_valid(&out.signatures), "{:?}", out.signatures);
 }
 
 /// Expiry comes from the newest self-signature of each bound user ID.
@@ -1341,6 +1353,37 @@ fn data_after_the_compressed_packet_is_still_checked() {
     flipped[at] ^= 1;
     assert_eq!(decrypt(&esk, &flipped), Err(EngineError::NotIntegrityProtected));
     assert_eq!(decrypt(&esk, &body[..body.len() - 5000]), Err(EngineError::NotIntegrityProtected));
-    let (esk, body) = seipd_v2_to(&bob, &[compressed, literal(b"hidden")].concat());
+    let (esk, body) = seipd_v2_to(&bob, &[compressed.clone(), literal(b"hidden")].concat());
     assert_eq!(decrypt(&esk, &body), Err(EngineError::Malformed));
+    // A packet after the encrypted packet itself.
+    let (esk, body) = seipd_v2_to(&bob, &compressed);
+    let outside = [esk.clone(), packet(18, &body), literal(b"outside")].concat();
+    assert_eq!(engine::decrypt(&outside, &secret_armor(&bob), b"", b"", now()).map(|_| ()),
+               Err(EngineError::Malformed));
+
+    // The same checks through nested and signed layers.
+    let alice = generate("Alice <alice@example.org>", None);
+    let mut sig = Vec::new();
+    DetachedSignature::sign_binary_data(thread_rng(), &alice.primary_key, &Password::empty(),
+                                        HashAlgorithm::Sha256, &b"shown"[..])
+        .unwrap()
+        .signature
+        .to_writer_with_header(&mut sig)
+        .unwrap();
+    let wrap = |inner: &[u8]| packet(8, &[&[1u8][..], &stored_deflate(inner)].concat());
+    let padding = packet(21, &vec![0u8; 200_000]);
+    for (shape, inner) in [
+        ("nested", [wrap(&compressed), padding.clone()].concat()),
+        ("nested, padding inside", wrap(&[compressed.clone(), padding.clone()].concat())),
+        ("signed", [sig.clone(), compressed.clone(), padding.clone()].concat()),
+    ] {
+        let (esk, body) = seipd_v2_to(&bob, &inner);
+        assert_eq!(decrypt(&esk, &body).unwrap(), b"shown", "{shape}");
+        let mut flipped = body.clone();
+        let at = flipped.len() - 3000;
+        flipped[at] ^= 1;
+        assert_eq!(decrypt(&esk, &flipped), Err(EngineError::NotIntegrityProtected), "{shape}");
+        assert_eq!(decrypt(&esk, &body[..body.len() - 5000]), Err(EngineError::NotIntegrityProtected),
+                   "{shape}");
+    }
 }

@@ -634,7 +634,28 @@ fn capped<T: PartialEq>(items: Vec<T>) -> Result<Vec<T>, EngineError> {
 
 fn parse_certs(certs: &[u8]) -> Result<Vec<SignedPublicKey>, EngineError> {
     let (public, secret) = read_keys(certs)?;
-    Ok(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect())
+    Ok(unique(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect()))
+}
+
+/// One copy per primary key, so that a stale copy (say, the public half of
+/// a secret key) cannot report Good for a key another copy revokes: the
+/// first copy is kept unless a later one is revoked.
+fn unique(certs: Vec<SignedPublicKey>) -> Vec<SignedPublicKey> {
+    let mut out: Vec<SignedPublicKey> = Vec::new();
+    for cert in certs {
+        let fingerprint = cert.primary_key.fingerprint();
+        match out.iter_mut().find(|c| c.primary_key.fingerprint() == fingerprint) {
+            None => out.push(cert),
+            Some(kept) => {
+                if Cert::new(&cert).validity == Validity::Revoked
+                    && Cert::new(kept).validity != Validity::Revoked
+                {
+                    *kept = cert;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A detached signature (`application/pgp-signature`) over `data`, which
@@ -724,6 +745,7 @@ pub fn decrypt(
     }
     let mut public = parse_certs(certs)?;
     public.extend(secrets.iter().map(|k| k.to_public_key()));
+    let public = unique(public);
     let certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
 
     let source = BufReader::new(Cursor::new(message));
@@ -870,18 +892,29 @@ impl Budget<'_> {
     fn drain_enclosing(&mut self) -> std::io::Result<()> {
         let body = self.inner.get_mut();
         std::io::copy(body, &mut std::io::sink())?;
-        let mut parser = pgp::packet::PacketParser::new(body.get_mut());
-        while let Some(packet) = parser.next_ref() {
-            let mut packet = packet.map_err(std::io::Error::other)?;
-            match packet.packet_header().tag() {
-                Tag::Padding | Tag::Marker | Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => {
-                    std::io::copy(&mut packet, &mut std::io::sink())?;
-                }
-                _ => return Err(std::io::Error::other("unexpected packet after compressed data")),
-            }
+        let enclosing = body.get_mut();
+        only_padding(&mut *enclosing)?;
+        // Directly inside the encrypted packet: also what follows that packet.
+        if let MessageReader::Edata(edata) = enclosing {
+            only_padding(edata.get_mut().get_mut())?;
         }
         Ok(())
     }
+}
+
+/// Reads `source` to its end, accepting only padding-like packets.
+fn only_padding(source: impl std::io::BufRead) -> std::io::Result<()> {
+    let mut parser = pgp::packet::PacketParser::new(source);
+    while let Some(packet) = parser.next_ref() {
+        let mut packet = packet.map_err(std::io::Error::other)?;
+        match packet.packet_header().tag() {
+            Tag::Padding | Tag::Marker | Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => {
+                std::io::copy(&mut packet, &mut std::io::sink())?;
+            }
+            _ => return Err(std::io::Error::other("unexpected packet after compressed data")),
+        }
+    }
+    Ok(())
 }
 
 impl Read for Budget<'_> {

@@ -919,3 +919,43 @@ fn signing_follows_the_senders_current_certificate() {
         Err(EngineError::KeyRevoked)
     );
 }
+
+/// A binding made on a clock running ahead does not block signing while
+/// the current one is in force.
+#[test]
+fn a_future_binding_beside_the_current_one_does_not_block_signing() {
+    let key = private(&alice().secret_key);
+    let mut cert = public(&alice().public_key);
+    let sub = &mut cert.public_subkeys[0];
+    let mut config = sub.signatures[0].config().unwrap().clone();
+    let ahead = pgp::types::Timestamp::from_secs(1_800_003_600);
+    config.hashed_subpackets = config
+        .hashed_subpackets
+        .into_iter()
+        .map(|mut p| {
+            if let SubpacketData::SignatureCreationTime(t) = &mut p.data {
+                *t = ahead;
+            }
+            pgp::packet::Subpacket::regular(p.data).unwrap()
+        })
+        .collect();
+    let binding = config
+        .sign_subkey_binding(
+            &key.primary_key,
+            key.primary_key.public_key(),
+            &Password::from(PW),
+            &sub.key,
+        )
+        .unwrap();
+    sub.signatures.push(binding);
+    let certs = cert.to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert!(sign_detached(
+        b"data",
+        &certs,
+        &alice().secret_key,
+        PW,
+        &SigningOptions::default(),
+        now()
+    )
+    .is_ok());
+}

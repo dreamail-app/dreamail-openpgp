@@ -434,6 +434,8 @@ fn cert_metadata(cert: &SignedPublicKey, now: SystemTime) -> Result<&Signature, 
     signatures
         .into_iter()
         .filter(|s| issued_by(s, &cert.primary_key))
+        // One made on a clock running ahead is not in effect yet.
+        .filter(|s| created(s) <= now_secs(now))
         .max_by_key(|s| created(s))
         .filter(|s| strong_hash(s) && signature_current(s, now))
         .ok_or(EngineError::PolicyViolation)
@@ -475,7 +477,7 @@ fn binding<'a>(
     }
     let sig = verified
         .into_iter()
-        .filter(|s| s.typ() == Some(SignatureType::SubkeyBinding))
+        .filter(|s| s.typ() == Some(SignatureType::SubkeyBinding) && created(s) <= now_secs(now))
         .max_by_key(|s| created(s))
         .ok_or(EngineError::PolicyViolation)?;
     if !strong_hash(sig)
