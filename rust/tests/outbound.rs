@@ -39,6 +39,20 @@ fn generated(profile: Profile, uid: &str) -> GeneratedKeyMaterial {
     )
     .unwrap()
 }
+
+#[test]
+#[ignore = "2000 production Argon2id-protected keys; run explicitly for issue #16"]
+fn generated_modern_keys_survive_2000_import_roundtrips() {
+    for iteration in 0..2000 {
+        let key = generated(Profile::Modern, "Roundtrip <roundtrip@example.org>");
+        let inspected = engine::inspect_keys(&key.secret_key, now())
+            .unwrap_or_else(|error| panic!("inspection {iteration}: {error:?}"));
+        assert_eq!(inspected, vec![key.key.clone()], "inspection {iteration}");
+        let imported = engine::import_secret(&key.secret_key, now())
+            .unwrap_or_else(|error| panic!("import {iteration}: {error:?}"));
+        assert_eq!(imported.keys, vec![key.key], "import {iteration}");
+    }
+}
 fn alice() -> &'static GeneratedKeyMaterial {
     static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
     KEY.get_or_init(|| generated(Profile::Modern, "Alice <alice@example.org>"))
