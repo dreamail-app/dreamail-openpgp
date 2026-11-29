@@ -1911,3 +1911,79 @@ fn certificate_merge_preserves_attributes_and_bounds_union_output() {
         Err(EngineError::TooLarge)
     ));
 }
+
+#[test]
+fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
+    use engine::certificates::merge_certificates as merge;
+    for material in [alice(), bob()] {
+        let key = unprotected(material);
+        let mut cert = public(&material.public_key);
+        let config = changed_config(&cert.details.direct_signatures[0], 1_800_000_000, Some(60));
+        cert.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        let early = now() + Duration::from_secs(1);
+        let late = now() + Duration::from_secs(61);
+        let signature = sign_detached(
+            b"expiry",
+            &armor(&cert),
+            &material.secret_key,
+            PW,
+            &SigningOptions::default(),
+            early,
+        )
+        .unwrap();
+        assert!(matches!(
+            &engine::verify_detached(b"expiry", &signature, &armor(&cert), early).unwrap()[..],
+            [SignatureResult::Good { .. }]
+        ));
+        assert!(
+            matches!(&engine::verify_detached(b"expiry", &signature, &armor(&cert), late).unwrap()[..],
+            [SignatureResult::KeyNotValid { signer }] if signer.validity == Validity::Expired)
+        );
+
+        let mut stripped = cert.clone();
+        stripped.details.direct_signatures.clear();
+        let mut future = cert.clone();
+        let config = changed_config(&cert.details.direct_signatures[0], 1_800_001_000, None);
+        future.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        let mut expired = cert.clone();
+        let mut config = changed_config(&cert.details.direct_signatures[0], 1_800_000_000, None);
+        config.hashed_subpackets.push(
+            pgp::packet::Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                pgp::types::Duration::from_secs(30),
+            ))
+            .unwrap(),
+        );
+        expired.details.direct_signatures = vec![config
+            .sign_key(&key.primary_key, &Password::empty(), &cert.primary_key)
+            .unwrap()];
+        for bad in [&stripped, &future, &expired] {
+            let bytes = armor(bad);
+            assert_eq!(
+                engine::inspect_keys(&bytes, late).unwrap()[0].validity,
+                Validity::Broken
+            );
+            assert!(engine::import_public(&bytes, late).is_err());
+            assert!(matches!(
+                &engine::verify_detached(b"expiry", &signature, &bytes, late).unwrap()[..],
+                [SignatureResult::Bad]
+            ));
+            assert!(matches!(
+                merge(&bytes, &bytes, late),
+                Err(EngineError::PolicyViolation)
+            ));
+        }
+        // A partial update may omit direct signatures when the stored copy has them.
+        let restored = merge(&armor(&stripped), &armor(&cert), late).unwrap();
+        assert_eq!(restored.keys[0].validity, Validity::Expired);
+        let mut revoked = public(&material.revocation);
+        revoked.details.direct_signatures.clear();
+        assert_eq!(
+            engine::inspect_keys(&armor(&revoked), late).unwrap()[0].validity,
+            Validity::Revoked
+        );
+    }
+}

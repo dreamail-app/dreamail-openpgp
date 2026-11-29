@@ -483,6 +483,17 @@ impl<'a> Cert<'a> {
     }
 
     fn validity(&self, now: SystemTime) -> Validity {
+        // V6 stores primary expiry in direct-key signatures; stripping them
+        // must not turn an expired certificate into a non-expiring one.
+        if self.validity == Validity::Valid
+            && self.cert.primary_key.version() == pgp::types::KeyVersion::V6
+            && !self.grants.iter().copied()
+                .filter(|s| s.typ() == Some(SignatureType::Key) && created(s) <= now_secs(now))
+                .max_by_key(|s| created(s))
+                .is_some_and(|s| in_force(s, now, 0))
+        {
+            return Validity::Broken;
+        }
         match (self.validity, self.expiration(now)) {
             (Validity::Valid, Some(at)) if now_secs(now) >= at => Validity::Expired,
             (v, _) => v,

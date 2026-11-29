@@ -114,8 +114,10 @@ signature rejects the entire operation instead of modifying a stored copy.
 Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
 newer owner signatures update expiry, including removing it. Primary expiry
 comes from the newest self-signature already made (v6: direct-key signatures;
-v4: direct-key or unrevoked-user self-signatures). Equal-time primary expiry
-conflicts use the earliest finite expiry. Subkeys use their newest binding.
+v4: direct-key or unrevoked-user self-signatures). A v6 certificate without
+a current, verified direct-key self-signature is broken; removing it cannot
+remove primary expiry. Revoked certificates remain revoked. Equal-time primary
+expiry conflicts use the earliest finite expiry. Subkeys use their newest binding.
 Future-dated renewals are retained but are not yet effective. Expired/revoked
 certificates can be refreshed; their current status is returned in `keys`.
 
