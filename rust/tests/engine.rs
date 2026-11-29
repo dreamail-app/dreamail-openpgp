@@ -1409,3 +1409,48 @@ fn data_after_the_compressed_packet_is_still_checked() {
                    "{shape}");
     }
 }
+
+/// Alice's signing subkey re-tagged as the primary key of a certificate
+/// nobody certified: broken, so it neither decides nor hides her Good.
+#[test]
+fn a_broken_certificate_around_anothers_key_decides_nothing() {
+    use pgp::ser::Serialize;
+    let alice = make(Spec { signing_subkey: true, ..Default::default() });
+    let data = b"payload";
+    let sig = subkey_sig(&alice, data);
+    let body = alice.to_public_key().public_subkeys[1].key.to_bytes().unwrap();
+    let hostile = [packet(6, &body), packet(13, b"Mallory <m@example.net>")].concat();
+    assert!(!matches!(&engine::verify_detached(data, &sig, &hostile, now()).unwrap()[..],
+                      [SignatureResult::Good { .. }]));
+    let alice_binary = alice.to_public_key().to_bytes().unwrap();
+    let certs = [hostile, alice_binary].concat();
+    let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
+    assert!(matches!(&result[..], [SignatureResult::Good { signer }]
+        if signer.user_ids == ["Alice <alice@example.org>"]), "{result:?}");
+}
+
+/// A signature naming more issuers than any real one is refused before it
+/// is matched against every key.
+#[test]
+fn a_signature_with_too_many_issuers_is_bad() {
+    use pgp::composed::SubpacketConfig;
+    let alice = generate("Alice <alice@example.org>", None);
+    let data = b"payload";
+    let sign = |extra: usize| {
+        let mut unhashed = vec![
+            Subpacket::regular(SubpacketData::IssuerFingerprint(alice.primary_key.fingerprint())).unwrap()];
+        for _ in 0..extra {
+            unhashed.push(Subpacket::regular(SubpacketData::IssuerKeyId(alice.primary_key.legacy_key_id())).unwrap());
+        }
+        let hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+        armor_sig(DetachedSignature::sign_binary_data_with_subpackets(
+            thread_rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
+            SubpacketConfig::UserDefined { hashed, unhashed })
+            .unwrap()
+            .signature)
+    };
+    let certs = public_armor(&alice);
+    assert!(good_signer(&engine::verify_detached(data, &sign(7), &certs, now()).unwrap()));
+    assert!(matches!(&engine::verify_detached(data, &sign(8), &certs, now()).unwrap()[..],
+                     [SignatureResult::Bad]));
+}

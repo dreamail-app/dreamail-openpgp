@@ -309,6 +309,33 @@ fn issued_by(sig: &Signature, key: &impl KeyDetails) -> bool {
         || sig.issuer_key_id().iter().any(|k| k.as_ref() == key_id.as_ref())
 }
 
+/// A data signature's issuer subpackets, read once: rPGP rebuilds the list
+/// from all subpackets on every call, and a signature is matched against
+/// every key given.
+struct Issuers {
+    fingerprints: Vec<Vec<u8>>,
+    key_ids: Vec<Vec<u8>>,
+}
+
+/// More issuer subpackets than any real signature carries.
+const MAX_ISSUERS: usize = 8;
+
+impl Issuers {
+    fn of(sig: &Signature) -> Option<Self> {
+        let fingerprints: Vec<Vec<u8>> =
+            sig.issuer_fingerprint().iter().map(|f| f.as_bytes().to_vec()).collect();
+        let key_ids: Vec<Vec<u8>> = sig.issuer_key_id().iter().map(|k| k.as_ref().to_vec()).collect();
+        (fingerprints.len() + key_ids.len() <= MAX_ISSUERS).then_some(Issuers { fingerprints, key_ids })
+    }
+
+    fn name(&self, key: &impl KeyDetails) -> bool {
+        let fingerprint = key.fingerprint();
+        let key_id = key.legacy_key_id();
+        self.fingerprints.iter().any(|f| f.as_slice() == fingerprint.as_bytes())
+            || self.key_ids.iter().any(|k| k.as_slice() == key_id.as_ref())
+    }
+}
+
 fn created(sig: &Signature) -> u64 {
     sig.created().map(secs).unwrap_or(0)
 }
@@ -477,10 +504,10 @@ impl<'a> Cert<'a> {
     /// sign flag or a verifying back-signature (the subkey's consent to this
     /// primary, RFC 9580 5.2.1) is not tied to this certificate for signing
     /// at all, so its signatures are never attributed to this certificate.
-    fn candidates(&self, sig: &Signature, now: SystemTime) -> Vec<Candidate<'a>> {
+    fn candidates(&self, issuers: &Issuers, now: SystemTime) -> Vec<Candidate<'a>> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
-        if issued_by(sig, primary) {
+        if issuers.name(primary) {
             // The newest self-signature already made carries the current key
             // flags; one dated beyond the clock skew is not yet in effect.
             let usable = self
@@ -494,7 +521,7 @@ impl<'a> Cert<'a> {
         // The same subkey may be listed more than once: it is judged once, on
         // the signatures of all its listings, so a revocation in any applies.
         let matching: Vec<_> = self.cert.public_subkeys.iter()
-            .filter(|sub| issued_by(sig, &sub.key))
+            .filter(|sub| issuers.name(&sub.key))
             .map(|sub| (sub, sub.key.fingerprint()))
             .collect();
         let mut seen = Vec::new();
@@ -581,13 +608,19 @@ fn check_signature(
     // primary cannot claim a signing subkey (that takes the subkey's own
     // back-signature), so only copies of the signer's own certificate can
     // compete, and the caller's order (its current copy first) decides.
+    let Some(issuers) = Issuers::of(sig) else { return SignatureResult::Bad };
     let mut issuer_known = false;
     for cert in certs {
-        let candidates = cert.candidates(sig, now);
+        let candidates = cert.candidates(&issuers, now);
         if candidates.is_empty() {
             continue;
         }
         issuer_known = true;
+        // A broken certificate decides nothing: anyone can build one around
+        // another's key packet (say, Alice's subkey re-tagged as a primary).
+        if cert.validity == Validity::Broken {
+            continue;
+        }
         if let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) {
             return judge(sig, cert, &candidate, now);
         }
@@ -643,7 +676,6 @@ fn parse_certs(certs: &[u8]) -> Result<Vec<SignedPublicKey>, EngineError> {
     let (public, secret) = read_keys(certs)?;
     Ok(public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect())
 }
-
 
 /// A detached signature (`application/pgp-signature`) over `data`, which
 /// for PGP/MIME is the canonical (CRLF) signed part.
