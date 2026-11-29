@@ -4,8 +4,8 @@ What this repo does: dreamail-openpgp provides OpenPGP key handling, incoming ve
 
 All eight numbered Ponytail findings below are addressed. The rest of this file
 preserves the original audit of `9f1c2a0`; its source line numbers refer to that
-revision. The three security leads and the audit's incomplete final verification
-remain open. Ordinary development regression tests below do not validate those
+revision. The three security leads are fixed (see "Security leads remediation" below); the audit's
+incomplete final verification remains open. Ordinary development regression tests below do not validate those
 separate security hypotheses.
 
 | Item | Change | Regression evidence |
@@ -30,6 +30,23 @@ The system's GnuPG 2.5 initially failed the four tests that explicitly require
 2.4; rerunning with the local 2.4.9 passed all four. No permanent tool or Git
 configuration was changed. No new latency benchmark or XCFramework release build
 was performed for this follow-up.
+
+## Security leads remediation — 29 November 2026
+
+All three security leads were reproduced with dummy keys generated at run
+time, and are fixed in `rust/src/engine.rs`.
+
+| Lead | Reproduced | Fix | Regression test |
+|---|---|---|---|
+| Signing subkey without back-signature (medium) | Bob's certificate binding Alice's public signing subkey made Alice's signature `Good` under Bob's fingerprint and user ID | A signing binding needs a verifying embedded back-signature, or the subkey is not tied to that certificate | `a_signing_subkey_without_a_back_signature_signs_for_nobody` |
+| Authorization time not enforced (low) | An expired subkey binding and an expired primary self-signature still gave `Good` | The newest self-signature or binding that grants signing must be current: created no later than now plus clock skew, own expiry not passed; else `KeyNotValid` | `an_expired_or_future_subkey_binding_does_not_grant_signing`, `an_expired_or_future_self_signature_does_not_grant_signing` |
+| Signature budget after expansion (medium) | 380,000 signature packets in a 45 MB encrypted, compressed message: 5.5 s and 1.6 GB before rejection; real compression expands without bound | Each compressed layer, also one under signatures, is parsed through a reader allowing 1 MiB before its message is built (`TooLarge` beyond); the signature count is checked before any plaintext is hashed. Same input: 0.2 s | `signature_metadata_inside_encrypted_content_is_bounded` |
+
+Residual: signature packets placed directly inside the encrypted packet,
+without compression, are bounded only by the 48 MiB input limit (about
+1.5 GB and 4 s at that limit). Capping them needs a limit in rPGP's message
+parser, or decrypting the session key outside rPGP, which this repository
+does not do.
 
 ## Original audit
 

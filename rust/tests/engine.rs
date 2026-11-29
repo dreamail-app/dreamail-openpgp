@@ -1033,3 +1033,172 @@ fn cleartext_distinct_signature_limit_preserves_duplicate_handling() {
         Err(EngineError::Malformed)
     );
 }
+
+// MARK: - Signing authority (audit 2026-11-29, security leads)
+
+/// `config` re-issued by `issuer`: no back-signature, no issuer subpackets.
+fn reissued(config: &SignatureConfig, issuer: &SignedSecretKey) -> SignatureConfig {
+    let mut c = config.clone();
+    for list in [&mut c.hashed_subpackets, &mut c.unhashed_subpackets] {
+        list.retain(|p| !matches!(p.data, SubpacketData::EmbeddedSignature(_)
+            | SubpacketData::IssuerFingerprint(_) | SubpacketData::IssuerKeyId(_)));
+    }
+    c.hashed_subpackets.push(
+        Subpacket::regular(SubpacketData::IssuerFingerprint(issuer.primary_key.fingerprint())).unwrap());
+    c
+}
+
+/// Bob binds Alice's public signing subkey to himself. Without the
+/// subkey's back-signature, Alice's signatures must not count as Bob's.
+#[test]
+fn a_signing_subkey_without_a_back_signature_signs_for_nobody() {
+    let alice = make(Spec { signing_subkey: true, ..Default::default() });
+    let bob = generate("Bob <bob@example.net>", None);
+    let data = b"payload";
+    let sig = subkey_sig(&alice, data);
+    let alice_sub = alice.to_public_key().public_subkeys[1].clone();
+    let mut fake = bob.to_public_key();
+    let binding = reissued(alice_sub.signatures[0].config().unwrap(), &bob)
+        .sign_subkey_binding(&bob.primary_key, &fake.primary_key, &Password::empty(), &alice_sub.key)
+        .unwrap();
+    fake.public_subkeys.push(pgp::composed::SignedPublicSubKey::new(alice_sub.key.clone(), vec![binding]));
+    let result = engine::verify_detached(data, &sig, &armor_public(&fake), now()).unwrap();
+    assert!(!matches!(&result[..], [SignatureResult::Good { .. } | SignatureResult::KeyNotValid { .. }]),
+            "{result:?}");
+    // Control: Alice's own certificate still verifies.
+    assert!(good_signer(&engine::verify_detached(data, &sig, &public_armor(&alice), now()).unwrap()));
+}
+
+/// A subkey binding whose signature has expired, or is not yet valid, no
+/// longer grants signing.
+#[test]
+fn an_expired_or_future_subkey_binding_does_not_grant_signing() {
+    let alice = make(Spec { signing_subkey: true, ..Default::default() });
+    let data = b"payload";
+    let sig = subkey_sig(&alice, data);
+    let with_binding = |created: Timestamp, extra: Vec<SubpacketData>| {
+        let mut cert = alice.to_public_key();
+        let original = cert.public_subkeys[1].signatures[0].config().unwrap().clone();
+        let binding = retimed(&original, created, extra)
+            .sign_subkey_binding(&alice.primary_key, &cert.primary_key, &Password::empty(),
+                                 &cert.public_subkeys[1].key)
+            .unwrap();
+        cert.public_subkeys[1].signatures = vec![binding];
+        armor_public(&cert)
+    };
+    let expiring = with_binding(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))]);
+    assert!(good_signer(&engine::verify_detached(data, &sig, &expiring, now()).unwrap()));
+    assert!(key_not_valid(&engine::verify_detached(data, &sig, &expiring, later(2)).unwrap()));
+    let future = with_binding(ts(86_400), vec![]);
+    assert!(key_not_valid(&engine::verify_detached(data, &sig, &future, now()).unwrap()));
+    assert!(good_signer(&engine::verify_detached(data, &sig, &future, later(2)).unwrap()));
+}
+
+/// The same for the self-signature that lets the primary key sign.
+#[test]
+fn an_expired_or_future_self_signature_does_not_grant_signing() {
+    let alice = generate("Alice <alice@example.org>", None);
+    let data = b"payload";
+    let sig = detached(&alice, "", data);
+    let with_self_sig = |created: Timestamp, extra: Vec<SubpacketData>| {
+        let mut cert = alice.to_public_key();
+        let original = cert.details.users[0].signatures[0].config().unwrap().clone();
+        let binding = retimed(&original, created, extra)
+            .sign_certification(&alice.primary_key, &cert.primary_key, &Password::empty(),
+                                Tag::UserId, &cert.details.users[0].id)
+            .unwrap();
+        cert.details.users[0].signatures = vec![binding];
+        armor_public(&cert)
+    };
+    let expiring = with_self_sig(ts(5), vec![SubpacketData::SignatureExpirationTime(days(1))]);
+    assert!(good_signer(&engine::verify_detached(data, &sig, &expiring, now()).unwrap()));
+    assert!(key_not_valid(&engine::verify_detached(data, &sig, &expiring, later(2)).unwrap()));
+    let future = with_self_sig(ts(86_400), vec![]);
+    assert!(key_not_valid(&engine::verify_detached(data, &sig, &future, now()).unwrap()));
+}
+
+// MARK: - Signature budget inside encrypted content
+
+/// Raw DEFLATE (OpenPGP "ZIP") made of stored blocks: no compression, but a
+/// real compressed layer for the parser.
+fn stored_deflate(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let chunks: Vec<&[u8]> = data.chunks(65_535).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        out.push(u8::from(i + 1 == chunks.len()));
+        let len = chunk.len() as u16;
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+/// `signatures` copies of one signature packet before a literal packet,
+/// optionally inside a compressed packet, encrypted (SEIPD v1) to `to`.
+fn many_signatures(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: usize,
+                   compressed: bool) -> Vec<u8> {
+    many_signatures_under(to, signer, signatures, compressed, 0)
+}
+
+/// The same, with `outer` signature packets ahead of the compressed layer.
+fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: usize,
+                         compressed: bool, outer: usize) -> Vec<u8> {
+    use pgp::{packet::{LiteralData, PacketTrait, PublicKeyEncryptedSessionKey,
+                      SymEncryptedProtectedData}};
+    let mut rng = thread_rng();
+    let text = b"hello";
+    let mut one = Vec::new();
+    DetachedSignature::sign_binary_data(&mut rng, &signer.primary_key, &Password::empty(),
+                                        HashAlgorithm::Sha256, &text[..])
+        .unwrap()
+        .signature
+        .to_writer_with_header(&mut one)
+        .unwrap();
+    let mut inner = one.repeat(signatures);
+    LiteralData::from_bytes("", text.to_vec().into())
+        .unwrap()
+        .to_writer_with_header(&mut inner)
+        .unwrap();
+    if compressed {
+        let mut body = vec![1u8]; // ZIP
+        body.extend(stored_deflate(&inner));
+        inner = [one.repeat(outer), packet(8, &body)].concat();
+    }
+    let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let public = to.to_public_key();
+    let mut out = Vec::new();
+    PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &key[..].into(),
+                                                      SymmetricKeyAlgorithm::AES256,
+                                                      &public.public_subkeys[0].key)
+        .unwrap()
+        .to_writer_with_header(&mut out)
+        .unwrap();
+    SymEncryptedProtectedData::encrypt_seipdv1(&mut rng, SymmetricKeyAlgorithm::AES256, &key, &inner)
+        .unwrap()
+        .to_writer_with_header(&mut out)
+        .unwrap();
+    out
+}
+
+#[test]
+fn signature_metadata_inside_encrypted_content_is_bounded() {
+    let alice = generate("Alice <alice@example.org>", None);
+    let bob = generate("Bob <bob@example.net>", None);
+    let decrypt = |msg: &[u8]| {
+        engine::decrypt(msg, &secret_armor(&bob), b"", &public_armor(&alice), now()).map(|d| d.signatures)
+    };
+    for compressed in [false, true] {
+        let ok = decrypt(&many_signatures(&bob, &alice, 1, compressed)).unwrap();
+        assert!(good_signer(&ok), "compressed={compressed}: {ok:?}");
+        assert_eq!(decrypt(&many_signatures(&bob, &alice, 17, compressed)), Err(EngineError::Malformed));
+    }
+    // Expanded signature packets beyond the prelude budget stop parsing early.
+    let flood = many_signatures(&bob, &alice, 40_000, true);
+    assert_eq!(decrypt(&flood), Err(EngineError::TooLarge));
+    // Also when the compressed layer sits under a signature.
+    let ok = decrypt(&many_signatures_under(&bob, &alice, 0, true, 1)).unwrap();
+    assert!(good_signer(&ok), "{ok:?}");
+    let flood = many_signatures_under(&bob, &alice, 40_000, true, 1);
+    assert_eq!(decrypt(&flood), Err(EngineError::TooLarge));
+}

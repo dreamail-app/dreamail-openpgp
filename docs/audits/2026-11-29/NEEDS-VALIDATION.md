@@ -1,5 +1,9 @@
 # Security leads requiring validation
 
+**Status, 29 November 2026:** all three leads below were reproduced and are
+fixed; see "Security leads remediation" in [REPORT.md](REPORT.md). The text
+below is the original record.
+
 **Partial audit.** Final independent record verification was not completed because the verifier service hit a usage limit. Each record below passed a separate candidate-level source review. No target code was executed, no exploit was demonstrated, and no severity is assigned. Reviewed source: `9f1c2a0e5c6a3a0260a476dcbe6064f581bc613b`.
 
 The safe fixture plans are follow-up work, not executed reproductions. Required OS-enforced memory containment and scratch disk quota were not verified. Do not execute target-controlled fixtures until all containment controls are available.

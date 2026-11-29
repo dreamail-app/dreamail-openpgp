@@ -15,6 +15,8 @@
 pub mod outbound;
 
 use std::io::{BufReader, Cursor, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgp::composed::{
@@ -362,6 +364,8 @@ struct Cert<'a> {
     expires: Option<u64>,
     /// The primary key may sign data (sign flag in its newest self-signature).
     primary_signs: bool,
+    /// That newest self-signature, whose own time limits the grant.
+    primary_grant: Option<&'a Signature>,
 }
 
 impl<'a> Cert<'a> {
@@ -378,7 +382,7 @@ impl<'a> Cert<'a> {
     /// - Ed448/X448 primary keys are `Unsupported`.
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
-                              expires: None, primary_signs: false };
+                              expires: None, primary_signs: false, primary_grant: None };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
@@ -430,10 +434,8 @@ impl<'a> Cert<'a> {
             .map(|d| key_created + d)
             .min();
         // The newest self-signature overall carries the current key flags.
-        this.primary_signs = newest
-            .iter()
-            .max_by_key(|s| created(s))
-            .is_some_and(|s| s.key_flags().sign());
+        this.primary_grant = newest.iter().copied().max_by_key(|s| created(s));
+        this.primary_signs = this.primary_grant.is_some_and(|s| s.key_flags().sign());
         // Every revocation is tried against the primary key, whatever issuer
         // it names (an issuer subpacket is not authenticated).
         let revoked = cert.details.revocation_signatures.iter()
@@ -469,12 +471,17 @@ impl<'a> Cert<'a> {
     /// Keys that may have issued `sig` (by issuer subpacket), each with
     /// whether it may sign data now. A subkey may sign only if its newest
     /// verifying binding carries the sign flag, it has no verifying
-    /// revocation, and that binding's expiry has not passed.
+    /// revocation, and that binding's expiry has not passed. The
+    /// signature granting signing (newest self-signature, or binding) must
+    /// itself be current at `now`. A signing binding without a verifying
+    /// back-signature (the subkey's consent to this primary, RFC 9580
+    /// 5.2.1) does not tie the subkey to this certificate at all.
     fn candidates(&self, sig: &Signature, now: SystemTime) -> Vec<Candidate<'a>> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
         if issued_by(sig, primary) {
-            out.push(Candidate { key: SigningKey::Primary(primary), usable: self.primary_signs });
+            let usable = self.primary_signs && self.primary_grant.is_some_and(|g| current(g, now));
+            out.push(Candidate { key: SigningKey::Primary(primary), usable });
         }
         for sub in &self.cert.public_subkeys {
             if !issued_by(sig, &sub.key) {
@@ -494,16 +501,35 @@ impl<'a> Cert<'a> {
                 }
             }
             let Some(binding) = newest else { continue };
+            if binding.key_flags().sign()
+                && !binding.embedded_signature().is_some_and(|back| {
+                    self_hash_ok(back) && back.verify_primary_key_binding(&sub.key, primary).is_ok()
+                })
+            {
+                continue;
+            }
             let expired = binding
                 .key_expiration_time()
                 .map(|d| u64::from(d.as_secs()))
                 .filter(|d| *d != 0)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
-            let usable = binding.key_flags().sign() && !revoked && !expired;
+            let usable = binding.key_flags().sign() && !revoked && !expired && current(binding, now);
             out.push(Candidate { key: SigningKey::Subkey(&sub.key), usable });
         }
         out
     }
+}
+
+/// A self-signature or binding is in force at `now`: made no later than
+/// the clock skew allows, and its own expiry (if any) not passed.
+fn current(sig: &Signature, now: SystemTime) -> bool {
+    let made = created(sig);
+    let now_s = now_secs(now);
+    made <= now_s + CLOCK_SKEW_SECS
+        && !sig
+            .signature_expiration_time()
+            .map(|d| u64::from(d.as_secs()))
+            .is_some_and(|d| d != 0 && now_s >= made + d)
 }
 
 // MARK: - Signatures
@@ -691,11 +717,17 @@ pub fn decrypt(
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
     // Compressed, or signed-then-compressed, possibly nested a few times.
-    for _ in 0..4 {
-        if !(decrypted.is_compressed() || decrypted.is_signed()) {
-            break;
+    let tripped = Arc::new(AtomicBool::new(false));
+    decrypted = unpack(decrypted, &tripped, 4).map_err(|e| {
+        if tripped.load(Ordering::Relaxed) {
+            EngineError::TooLarge
+        } else {
+            content_error(&e, addressed.gnupg_aead)
         }
-        decrypted = decrypted.decompress().map_err(|e| content_error(&e, addressed.gnupg_aead))?;
+    })?;
+    // Before any plaintext is hashed: rPGP hashes it once per signature.
+    if signature_count(&decrypted) > MAX_SIGNATURES {
+        return Err(EngineError::Malformed);
     }
     let mut plaintext = Zeroizing::new(Vec::new());
     // For SEIPD v1 rPGP checks the MDC before releasing plaintext; for SEIPD
@@ -712,11 +744,7 @@ pub fn decrypt(
 
     let mut signatures = Vec::new();
     if let Message::Signed { reader, .. } = &decrypted {
-        let count = reader.num_signatures();
-        if count > MAX_SIGNATURES {
-            return Err(EngineError::Malformed);
-        }
-        for index in 0..count {
+        for index in 0..reader.num_signatures() {
             let Some(sig) = reader.signature(index).cloned() else { continue };
             signatures.push(check_signature(&sig, &certs, now, |key| {
                 decrypted.verify_nested_explicit(index, key.as_dyn()).is_ok()
@@ -724,6 +752,79 @@ pub fn decrypt(
         }
     }
     Ok(Decryption { integrity_protected: true, signatures, plaintext })
+}
+
+/// Signature and one-pass signature packets in all signed layers.
+fn signature_count(message: &Message<'_>) -> usize {
+    match message {
+        Message::Signed { reader, .. } => reader.num_signatures() + signature_count(reader.get_ref()),
+        _ => 0,
+    }
+}
+
+/// Bytes rPGP may parse from a decompressed layer before it reaches the
+/// layer's data: room for `MAX_SIGNATURES` large signature packets.
+const MAX_PRELUDE: u64 = 1024 * 1024;
+
+/// Decompresses every compressed layer, including one under signatures.
+/// rPGP keeps every signature packet it parses ahead of the data, and
+/// compression lets a small message expand into millions of them; so each
+/// decompressed layer is parsed from a reader that allows `MAX_PRELUDE`
+/// bytes until the layer's message is built, then the plaintext limit.
+fn unpack<'a>(message: Message<'a>, tripped: &Arc<AtomicBool>, depth: u8) -> pgp::errors::Result<Message<'a>> {
+    match message {
+        Message::Compressed { reader, .. } => {
+            if depth == 0 {
+                return Err(PgpError::Message { message: "too deeply nested".into(),
+                                               backtrace: None });
+            }
+            let left = Arc::new(AtomicU64::new(MAX_PRELUDE));
+            let source = Budget { inner: reader.decompress()?, left: left.clone(),
+                                  tripped: tripped.clone() };
+            let inner = Message::from_bytes(BufReader::new(source))?;
+            left.store(MAX_PLAINTEXT + MAX_PRELUDE, Ordering::Relaxed);
+            unpack(inner, tripped, depth - 1)
+        }
+        Message::Signed { mut reader, is_nested } if depth > 0 => {
+            let inner = std::mem::replace(reader.get_mut(), placeholder()?);
+            *reader.get_mut() = unpack(inner, tripped, depth - 1)?;
+            Ok(Message::Signed { reader, is_nested })
+        }
+        other => Ok(other),
+    }
+}
+
+/// An empty literal message, to hold a place while a layer is swapped.
+fn placeholder() -> pgp::errors::Result<Message<'static>> {
+    const EMPTY_LITERAL: &[u8] = &[0xCB, 6, b'b', 0, 0, 0, 0, 0];
+    Message::from_bytes(Cursor::new(EMPTY_LITERAL))
+}
+
+/// A reader that fails once `left` bytes have been read, and says so.
+#[derive(Debug)]
+struct Budget<R> {
+    inner: R,
+    left: Arc<AtomicU64>,
+    tripped: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left.load(Ordering::Relaxed);
+        if left == 0 && !buf.is_empty() {
+            // Only fail if more data really follows.
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                return Ok(0);
+            }
+            self.tripped.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::other("decompressed layer too large"));
+        }
+        let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        self.left.fetch_sub(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
