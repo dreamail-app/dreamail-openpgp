@@ -453,7 +453,7 @@ impl<'a> Cert<'a> {
 
     fn summary(&self, has_secret: bool, now: SystemTime) -> KeySummary {
         KeySummary {
-            algorithm: format!("{:?}", self.cert.primary_key.algorithm()),
+            algorithm: outbound::algorithm_name(self.cert.primary_key.algorithm()),
             version: self.cert.primary_key.version().into(),
             subkeys: outbound::inspect_subkeys(self.cert, now),
             fingerprint: hex(self.cert.primary_key.fingerprint().as_bytes()),

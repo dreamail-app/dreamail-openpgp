@@ -63,8 +63,8 @@ typedef struct {
 DMResult dm_pgp_capabilities(void);
 DMKeyMaterialResult dm_pgp_generate_key(DMInput options, DMInput passphrase, int64_t now_unix);
 void dm_pgp_free_key_material(DMKeyMaterialResult result);
-DMResult dm_pgp_sign_detached(DMInput data, DMInput secret, DMInput passphrase,
-                              DMInput options, int64_t now_unix);
+DMResult dm_pgp_sign_detached(DMInput data, DMInput certs, DMInput secret,
+                              DMInput passphrase, DMInput options, int64_t now_unix);
 DMResult dm_pgp_plan_encryption(DMInput certs, DMInput options, int64_t now_unix);
 DMResult dm_pgp_encrypt(DMInput data, DMInput certs, DMInput options, int64_t now_unix);
 DMResult dm_pgp_sign_encrypt(DMInput data, DMInput certs, DMInput options,

@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let data = b"Content-Type: text/plain\r\n\r\nIndependent interoperability check\r\n";
         let signature = sign_detached(
             data,
+            &key.public_key,
             &key.secret_key,
             b"dummy-interop-passphrase",
             &SigningOptions::default(),

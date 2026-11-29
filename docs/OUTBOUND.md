@@ -52,8 +52,11 @@ primary fingerprint keeps its last value; that selection is still fully validate
 `schema_version` defaults to `1`. Never put passphrases
 or secret material in options: use the separate byte inputs. Passphrases are
 nonempty byte strings up to 1024 bytes. Key bundles are at most 1 MiB, with at
-most 32 selected encryption certificates including the sender. Payloads and
-complete armored output are bounded by the existing 48 MiB limit.
+most 32 selected encryption certificates including the sender; other
+certificates in the bundle are ignored and do not count. Payloads to encrypt
+are at most 32 MiB (`max_payload`), so the armored message stays within the
+48 MiB that the receiver accepts; detached signing takes up to 48 MiB
+(`max_signed_payload`).
 
 `DMResult.json` contains `ok`, metadata or an error string; `.data` contains
 the armored signature/message. Always call `dm_pgp_free` exactly once.
@@ -89,7 +92,7 @@ beyond ten years. Outbound timestamps must fit OpenPGP's 32-bit time range.
 Returns public/secret/revocation material and `key`, `profile`, `policy_version`
 in JSON. Persist the protected key and backup before enabling it for sending.
 
-### `dm_pgp_sign_detached(data, secret, passphrase, options, now_unix)`
+### `dm_pgp_sign_detached(data, certs, secret, passphrase, options, now_unix)`
 
 ```json
 {"schema_version":1,"signing_key_fingerprint":"FULL_SUBKEY_FINGERPRINT"}
@@ -100,8 +103,15 @@ deterministic tie-breaker. Explicit selection must be a full fingerprint,
 not a short key ID. This release signs with native Ed25519 or P-256 subkeys;
 it does not sign with a primary key or RSA/legacy EdDSA. Both the binding and
 signing subkey's back-signature must verify and be valid. Encrypted signing
-subkeys must use bounded Argon2id/AES-256-GCM protection; unsupported imported
-protection is rejected rather than running arbitrary expensive KDF settings.
+subkeys must be protected as generated keys are: Argon2id with 64 MiB and 3
+passes, 1 to 4 lanes, AES-256-GCM. Unprotected keys and any other protection
+are rejected (`policy_violation`) before a passphrase is tried.
+
+`certs` must hold the sender's own public certificate as the app currently
+stores it, exactly once. Validity, revocation and the signing subkey's binding
+are judged on it, not on the copy inside the secret key, so a revocation
+imported later stops signing (`key_revoked`). `dm_pgp_sign_encrypt` judges
+the signer the same way, on its `certs`.
 
 The input bytes are signed without text normalization. For PGP/MIME, the app
 must supply the final canonical MIME entity (headers, body and attachments).
@@ -148,7 +158,9 @@ must match `sender_fingerprint`. Signing options are the same as detached
 signing; validation and algorithm negotiation are repeated at execution.
 
 `dm_pgp_inspect_keys` additionally reports the primary algorithm/version and
-public subkey metadata, including outbound usability. Usability does not
+public subkey metadata, including outbound usability. Algorithm names are
+fixed strings (`Ed25519`, `X25519`, `ECDSA`, `ECDH`, `EdDSALegacy`, `RSA`,
+...); an algorithm without a name is `unknown_<number>` (RFC 9580 ID). Usability does not
 imply the app trusts that identity. It is false when primary policy or
 subkey validation fails.
 

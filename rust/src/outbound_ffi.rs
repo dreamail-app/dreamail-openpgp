@@ -104,6 +104,7 @@ pub unsafe extern "C" fn dm_pgp_free_key_material(result: DMKeyMaterialResult) {
 #[no_mangle]
 pub unsafe extern "C" fn dm_pgp_sign_detached(
     data: DMInput,
+    certs: DMInput,
     secret: DMInput,
     passphrase: DMInput,
     options: DMInput,
@@ -115,6 +116,7 @@ pub unsafe extern "C" fn dm_pgp_sign_detached(
                 engine::outbound::options(input(options, engine::outbound::MAX_OPTIONS)?)?;
             engine::outbound::sign_detached(
                 input(data, engine::MAX_INPUT)?,
+                input(certs, engine::outbound::MAX_KEY_INPUT)?,
                 input(secret, engine::outbound::MAX_KEY_INPUT)?,
                 input(passphrase, engine::outbound::MAX_PASSPHRASE)?,
                 &options,
@@ -123,7 +125,8 @@ pub unsafe extern "C" fn dm_pgp_sign_detached(
         };
         match run() {
             Ok(signature) => ok(
-                json!({"ok":true, "hash":"sha256", "policy_version":1}),
+                json!({"ok":true, "hash":"sha256",
+                        "policy_version": engine::outbound::POLICY_VERSION}),
                 signature,
             ),
             Err(e) => err(e),

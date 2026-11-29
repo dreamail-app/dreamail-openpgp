@@ -20,6 +20,10 @@ pub const DEFAULT_EXPIRY_SECS: u32 = 2 * 365 * 86_400;
 pub const MAX_KEY_INPUT: usize = 1024 * 1024;
 pub const MAX_OPTIONS: usize = 16 * 1024;
 pub const MAX_PASSPHRASE: usize = 1024;
+/// Largest payload `encrypt` and `sign_encrypt` accept: its armored message
+/// (about 4/3 larger, plus line breaks) stays within `MAX_INPUT`, so our own
+/// receiver reads it.
+pub const MAX_ENCRYPT_PAYLOAD: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +105,8 @@ pub fn capabilities() -> serde_json::Value {
         "aead": "gcm", "seipd_version": 2, "compression": false,
         "secret_key_protection": {"cipher":"aes256", "aead":"gcm", "s2k":"argon2id", "memory_kib":65536, "passes":3, "parallelism":1},
         "default_expiry_secs": DEFAULT_EXPIRY_SECS, "max_recipients": MAX_SESSION_KEYS,
-        "max_key_input": MAX_KEY_INPUT, "max_payload": MAX_INPUT,
+        "max_key_input": MAX_KEY_INPUT, "max_payload": MAX_ENCRYPT_PAYLOAD,
+        "max_signed_payload": MAX_INPUT,
         "client_defaults": {"sign":false, "encrypt":false, "sign_when_encrypting":true,
             "encrypt_to_self":true, "attach_public_key":false, "publish_public_key":false,
             "format":"pgp_mime", "passphrase_cache_secs":300},
@@ -553,35 +558,55 @@ fn secret_key(bytes: &[u8]) -> Result<SignedSecretKey, EngineError> {
     }
     Ok(secret.remove(0))
 }
+/// Outbound signing keys must be protected as `generate_key` protects them:
+/// Argon2id with 64 MiB and 3 passes (RFC 9580's second recommendation, also
+/// OpenPGP.js's default), at most 4 lanes, AES-256-GCM. An unprotected key
+/// would sign with any passphrase, so it is refused.
 fn check_protection(params: &SecretParams) -> Result<(), EngineError> {
-    if let SecretParams::Encrypted(e) = params {
-        match e.string_to_key_params() {
-            S2kParams::Aead {
-                sym_alg: SymmetricKeyAlgorithm::AES256,
-                aead_mode: AeadAlgorithm::Gcm,
-                s2k:
-                    StringToKey::Argon2 {
-                        t: 1..=3,
-                        p: 1..=4,
-                        m_enc: 3..=16,
-                        ..
-                    },
-                ..
-            } => (),
-            _ => return Err(EngineError::PolicyViolation),
-        }
+    let SecretParams::Encrypted(e) = params else {
+        return Err(EngineError::PolicyViolation);
+    };
+    match e.string_to_key_params() {
+        S2kParams::Aead {
+            sym_alg: SymmetricKeyAlgorithm::AES256,
+            aead_mode: AeadAlgorithm::Gcm,
+            s2k:
+                StringToKey::Argon2 {
+                    t: 3,
+                    p: 1..=4,
+                    m_enc: 16,
+                    ..
+                },
+            ..
+        } => Ok(()),
+        _ => Err(EngineError::PolicyViolation),
     }
-    Ok(())
 }
+/// The signing subkey, unlocked for this call. Its standing is judged on the
+/// sender's certificate as the app currently stores it (in `certs`), not on
+/// the copy inside the secret key: a revocation imported later must stop it.
 fn signer(
     key: &SignedSecretKey,
+    certs: &[u8],
     options: &SigningOptions,
     passphrase: &[u8],
     now: SystemTime,
 ) -> Result<pgp::packet::SecretSubkey, EngineError> {
     check_schema(options.schema_version)?;
     clock(now)?;
-    let public = key.to_public_key();
+    if certs.len() > MAX_KEY_INPUT {
+        return Err(EngineError::TooLarge);
+    }
+    let (bundle, secret) = read_keys(certs)?;
+    if !secret.is_empty() {
+        return Err(EngineError::InvalidOptions);
+    }
+    let primary = fp(&key.primary_key);
+    let mut own = bundle.into_iter().filter(|c| fp(&c.primary_key) == primary);
+    let public = own.next().ok_or(EngineError::InvalidOptions)?;
+    if own.next().is_some() {
+        return Err(EngineError::InvalidOptions);
+    }
     cert_metadata(&public, now)?;
     let index = select(
         &public,
@@ -606,8 +631,10 @@ fn signer(
     .map_err(|_| EngineError::Internal)
 }
 
+/// `certs` must hold the sender's own current public certificate.
 pub fn sign_detached(
     data: &[u8],
+    certs: &[u8],
     secret: &[u8],
     passphrase: &[u8],
     options: &SigningOptions,
@@ -615,7 +642,7 @@ pub fn sign_detached(
 ) -> Result<Vec<u8>, EngineError> {
     check_size(data)?;
     let key = secret_key(secret)?;
-    let sub = signer(&key, options, passphrase, now)?;
+    let sub = signer(&key, certs, options, passphrase, now)?;
     let signature = DetachedSignature::sign_binary_data_with_subpackets(
         rng()?,
         &sub,
@@ -662,8 +689,10 @@ fn prepare(
     }
     // Explicit primary fingerprints are the caller's acceptance decision. Never
     // encrypt to extra certificates merely because they occur in the input bundle.
+    // Only selected certificates count towards MAX_SESSION_KEYS; the
+    // bundle itself is bounded by MAX_KEY_INPUT.
     let (public, secret) = read_keys(certs)?;
-    if !secret.is_empty() || public.len() > MAX_SESSION_KEYS {
+    if !secret.is_empty() {
         return Err(EngineError::InvalidOptions);
     }
     let mut selected = Vec::new();
@@ -757,13 +786,19 @@ pub fn sign_encrypt(
     signing: &SigningOptions,
     now: SystemTime,
 ) -> Result<(EncryptionPlan, Vec<u8>), EngineError> {
-    check_size(data)?;
+    check_payload(data)?;
     let key = secret_key(secret)?;
-    let sub = signer(&key, signing, passphrase, now)?;
     if fp(&key.primary_key) != fingerprint(&options.sender_fingerprint)? {
         return Err(EngineError::PolicyViolation);
     }
+    let sub = signer(&key, certs, signing, passphrase, now)?;
     encrypt_inner(data, certs, options, Some(&sub), now)
+}
+fn check_payload(data: &[u8]) -> Result<(), EngineError> {
+    if data.len() > MAX_ENCRYPT_PAYLOAD {
+        return Err(EngineError::TooLarge);
+    }
+    Ok(())
 }
 fn encrypt_inner(
     data: &[u8],
@@ -772,7 +807,7 @@ fn encrypt_inner(
     signer: Option<&pgp::packet::SecretSubkey>,
     now: SystemTime,
 ) -> Result<(EncryptionPlan, Vec<u8>), EngineError> {
-    check_size(data)?;
+    check_payload(data)?;
     let (certs, indices, cipher) = prepare(certs, options, now)?;
     let plan = plan(&certs, &indices, cipher);
     let mut builder = MessageBuilder::from_reader("", Cursor::new(data)).seipd_v2(
@@ -841,7 +876,7 @@ pub(super) fn inspect_subkeys(cert: &SignedPublicKey, now: SystemTime) -> Vec<Su
                 .map(|d| secs(sub.key.created_at()) + u64::from(d.as_secs()));
             SubkeySummary {
                 fingerprint: fp(&sub.key),
-                algorithm: format!("{:?}", sub.key.algorithm()),
+                algorithm: algorithm_name(sub.key.algorithm()),
                 version: sub.key.version().into(),
                 created: secs(sub.key.created_at()),
                 expires,
@@ -850,6 +885,31 @@ pub(super) fn inspect_subkeys(cert: &SignedPublicKey, now: SystemTime) -> Vec<Su
             }
         })
         .collect()
+}
+
+/// Stable names for the `algorithm` fields in key summaries: the names
+/// rPGP 0.21's `Debug` gave, frozen here. They are part of the JSON the app
+/// reads, and an automatic rPGP upgrade could rename a variant. Other
+/// algorithms are reported by their RFC 9580 number.
+pub fn algorithm_name(alg: pgp::crypto::public_key::PublicKeyAlgorithm) -> String {
+    use pgp::crypto::public_key::PublicKeyAlgorithm as A;
+    match alg {
+        A::RSA => "RSA",
+        A::RSAEncrypt => "RSAEncrypt",
+        A::RSASign => "RSASign",
+        A::DSA => "DSA",
+        A::ElgamalEncrypt => "ElgamalEncrypt",
+        A::Elgamal => "Elgamal",
+        A::ECDH => "ECDH",
+        A::ECDSA => "ECDSA",
+        A::EdDSALegacy => "EdDSALegacy",
+        A::Ed25519 => "Ed25519",
+        A::X25519 => "X25519",
+        A::Ed448 => "Ed448",
+        A::X448 => "X448",
+        other => return format!("unknown_{}", u8::from(other)),
+    }
+    .to_owned()
 }
 
 #[cfg(test)]
@@ -880,16 +940,23 @@ mod tests {
         })
     }
 
+    fn own() -> Vec<u8> {
+        key()
+            .to_public_key()
+            .to_armored_bytes(ArmorOptions::default())
+            .unwrap()
+    }
+
     #[test]
     fn selected_signer_does_not_read_a_password_again_when_signing() {
         fn zeroizes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         zeroizes_on_drop::<PlainSecretParams>();
         zeroizes_on_drop::<SecretParams>();
         assert!(matches!(
-            signer(key(), &SigningOptions::default(), b"wrong", now()),
+            signer(key(), &own(), &SigningOptions::default(), b"wrong", now()),
             Err(EngineError::BadPassphrase)
         ));
-        let unlocked = signer(key(), &SigningOptions::default(), PW, now()).unwrap();
+        let unlocked = signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap();
         let unexpected_password =
             Password::from(|| -> Zeroizing<Vec<u8>> { panic!("second password derivation") });
         let sig = DetachedSignature::sign_binary_data(
@@ -948,6 +1015,10 @@ mod tests {
             (3, 5, 16),
             (3, 1, 2),
             (3, 1, 17),
+            (1, 1, 16),
+            (2, 1, 16),
+            (3, 1, 15),
+            (1, 1, 3),
         ] {
             rejected.push(standard(argon(t, p, m)));
         }
@@ -961,17 +1032,23 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                signer(&key, &SigningOptions::default(), b"wrong", now()),
+                signer(&key, &own(), &SigningOptions::default(), b"wrong", now()),
                 Err(EngineError::PolicyViolation)
             ));
         }
-        for (t, p, m) in [(1, 1, 3), (3, 4, 16)] {
+        // An unprotected key would sign with any passphrase.
+        let plain = signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap();
+        assert_eq!(
+            check_protection(plain.secret_params()),
+            Err(EngineError::PolicyViolation)
+        );
+        for (t, p, m) in [(3, 1, 16), (3, 4, 16)] {
             let params = SecretParams::Encrypted(EncryptedSecretParams::new(
                 vec![0; 32].into(),
                 standard(argon(t, p, m)),
             ));
             assert_eq!(check_protection(&params), Ok(()));
         }
-        assert!(signer(key(), &SigningOptions::default(), PW, now()).is_ok());
+        assert!(signer(key(), &own(), &SigningOptions::default(), PW, now()).is_ok());
     }
 }

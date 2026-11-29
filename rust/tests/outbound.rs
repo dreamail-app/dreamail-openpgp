@@ -137,7 +137,7 @@ fn detached_signatures_verify_with_the_actual_subkey_and_detect_changes() {
     for key in [alice(), bob()] {
         let data = b"Content-Type: text/plain\r\n\r\nHello\r\n";
         let signature =
-            sign_detached(data, &key.secret_key, PW, &SigningOptions::default(), now()).unwrap();
+            sign_detached(data, &key.public_key, &key.secret_key, PW, &SigningOptions::default(), now()).unwrap();
         let results = engine::verify_detached(data, &signature, &key.public_key, now()).unwrap();
         assert!(matches!(results.as_slice(), [SignatureResult::Good { .. }]));
         assert!(matches!(
@@ -157,6 +157,7 @@ fn detached_signatures_verify_with_the_actual_subkey_and_detect_changes() {
         assert_eq!(
             sign_detached(
                 data,
+                &key.public_key,
                 &key.secret_key,
                 b"wrong",
                 &SigningOptions::default(),
@@ -167,6 +168,7 @@ fn detached_signatures_verify_with_the_actual_subkey_and_detect_changes() {
         assert_eq!(
             sign_detached(
                 data,
+                &key.public_key,
                 &key.secret_key,
                 b"",
                 &SigningOptions::default(),
@@ -179,13 +181,14 @@ fn detached_signatures_verify_with_the_actual_subkey_and_detect_changes() {
             ..Default::default()
         };
         assert_eq!(
-            sign_detached(data, &key.secret_key, PW, &explicit_primary, now()),
+            sign_detached(data, &key.public_key, &key.secret_key, PW, &explicit_primary, now()),
             Err(EngineError::NoSigningKey)
         );
         let expired = now() + Duration::from_secs(u64::from(DEFAULT_EXPIRY_SECS));
         assert_eq!(
             sign_detached(
                 data,
+                &key.public_key,
                 &key.secret_key,
                 PW,
                 &SigningOptions::default(),
@@ -430,6 +433,7 @@ fn strict_options_limits_and_abi_errors_are_fail_closed() {
         dm_pgp_free_key_material(result);
         let result = dm_pgp_sign_detached(
             input(b"hello"),
+            input(&alice().public_key),
             input(&alice().secret_key),
             input(PW),
             input(br#"{"schema_version":2}"#),
@@ -490,6 +494,7 @@ fn every_outbound_abi_success_path_owns_and_releases_its_buffers() {
         dm_pgp_free(plan);
         let signature = dm_pgp_sign_detached(
             input(b"ABI test"),
+            input(public),
             input(secret),
             input(PW),
             input(b"{}"),
@@ -613,9 +618,14 @@ fn invalid_signing_subkey_bindings_fail_before_using_secret_material() {
             signing_key_fingerprint: Some(fingerprint),
         };
         let secret = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+        let public = key
+            .to_public_key()
+            .to_armored_bytes(ArmorOptions::default())
+            .unwrap();
         assert_eq!(
             sign_detached(
                 b"data",
+                &public,
                 &secret,
                 PW,
                 &signing,
@@ -651,6 +661,7 @@ fn unselected_certificates_do_not_receive_a_session_key_and_self_is_deduplicated
     assert_eq!(
         sign_detached(
             b"data",
+            &alice().public_key,
             &alice().secret_key,
             PW,
             &SigningOptions::default(),
@@ -806,4 +817,105 @@ fn equal_time_subkeys_select_the_same_actual_recipient_in_any_order() {
             assert_eq!(actual, selected);
         }
     }
+}
+
+// Review findings of 29 November 2026.
+
+#[test]
+fn the_advertised_payload_limit_is_the_one_encryption_honours() {
+    assert_eq!(
+        capabilities()["max_payload"],
+        json!(outbound::MAX_ENCRYPT_PAYLOAD)
+    );
+    let options = enc_options();
+    let largest = vec![b'a'; outbound::MAX_ENCRYPT_PAYLOAD];
+    let (_, message) = encrypt(&largest, &bundle(), &options, now()).unwrap();
+    assert!(message.len() <= engine::MAX_INPUT);
+    let over = vec![b'a'; outbound::MAX_ENCRYPT_PAYLOAD + 1];
+    assert_eq!(
+        encrypt(&over, &bundle(), &options, now()).map(|_| ()),
+        Err(EngineError::TooLarge)
+    );
+    // Refused before the passphrase is tried.
+    assert_eq!(
+        sign_encrypt(
+            &over,
+            &bundle(),
+            &options,
+            &alice().secret_key,
+            b"wrong",
+            &SigningOptions::default(),
+            now()
+        )
+        .map(|_| ()),
+        Err(EngineError::TooLarge)
+    );
+}
+
+#[test]
+fn algorithm_names_are_stable() {
+    let names = |key: &GeneratedKeyMaterial| {
+        let summary = &engine::inspect_keys(&key.public_key, now()).unwrap()[0];
+        let mut names = vec![summary.algorithm.clone()];
+        names.extend(summary.subkeys.iter().map(|s| s.algorithm.clone()));
+        names
+    };
+    assert_eq!(names(alice()), ["Ed25519", "Ed25519", "X25519"]);
+    assert_eq!(names(bob()), ["ECDSA", "ECDSA", "ECDH"]);
+}
+
+#[test]
+fn unselected_certificates_do_not_count_towards_the_recipient_limit() {
+    let many: Vec<u8> = std::iter::once(alice().public_key.as_slice())
+        .chain(std::iter::repeat_n(bob().public_key.as_slice(), 40))
+        .flatten()
+        .copied()
+        .collect();
+    let mut options = enc_options();
+    options.recipient_fingerprints = vec![alice().key.fingerprint.clone()];
+    assert!(encrypt(b"hi", &many, &options, now()).is_ok());
+    // A selected certificate given twice is still ambiguous.
+    options.recipient_fingerprints = vec![bob().key.fingerprint.clone()];
+    assert_eq!(
+        encrypt(b"hi", &many, &options, now()).map(|_| ()),
+        Err(EngineError::InvalidOptions)
+    );
+}
+
+#[test]
+fn signing_follows_the_senders_current_certificate() {
+    let sign = |certs: &[u8]| {
+        sign_detached(
+            b"data",
+            certs,
+            &alice().secret_key,
+            PW,
+            &SigningOptions::default(),
+            now(),
+        )
+        .map(|_| ())
+    };
+    assert_eq!(sign(&alice().public_key), Ok(()));
+    // The revocation certificate, imported after the key was made.
+    assert_eq!(sign(&alice().revocation), Err(EngineError::KeyRevoked));
+    let revoked = [alice().revocation.as_slice(), bob().public_key.as_slice()].concat();
+    assert_eq!(sign(&revoked), Err(EngineError::KeyRevoked));
+    // The sender's own certificate is required, once.
+    assert_eq!(sign(&bob().public_key), Err(EngineError::InvalidOptions));
+    assert_eq!(sign(b""), Err(EngineError::InvalidOptions));
+    let twice = [alice().public_key.as_slice(), alice().public_key.as_slice()].concat();
+    assert_eq!(sign(&twice), Err(EngineError::InvalidOptions));
+    assert_eq!(
+        sign_encrypt(
+            b"data",
+            &[alice().revocation.as_slice(), bob().public_key.as_slice()].concat(),
+            &enc_options(),
+            &alice().secret_key,
+            PW,
+            &SigningOptions::default(),
+            now()
+        )
+        .map(|_| ()),
+        Err(EngineError::KeyRevoked)
+    );
 }
