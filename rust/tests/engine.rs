@@ -156,6 +156,27 @@ fn inspect_reports_fingerprint_user_ids_secrecy_and_validity() {
     assert_eq!(engine::inspect_keys(b"", now()), Err(EngineError::Malformed));
 }
 
+#[test]
+fn key_armor_must_begin_at_the_start_of_a_line() {
+    use pgp::ser::Serialize;
+    let alice = generate("Alice <alice@example.org>", None);
+    for binary in [alice.to_bytes().unwrap(), alice.to_public_key().to_bytes().unwrap()] {
+        assert_eq!(engine::inspect_keys(&binary, now()).unwrap().len(), 1);
+    }
+    for armor in [public_armor(&alice), secret_armor(&alice)] {
+        for prefix in [":", " ", "\t", "text "] {
+            let input = [prefix.as_bytes(), &armor].concat();
+            assert_eq!(engine::inspect_keys(&input, now()), Err(EngineError::Malformed), "{prefix:?}");
+            assert_eq!(engine::import_public(&input, now()).err(), Some(EngineError::Malformed));
+            assert_eq!(engine::import_secret(&input, now()).err(), Some(EngineError::Malformed));
+        }
+        let preamble = [b"A key follows:\r\n".as_slice(), &armor].concat();
+        assert_eq!(engine::inspect_keys(&preamble, now()).unwrap().len(), 1);
+        let crlf = String::from_utf8(armor).unwrap().replace('\n', "\r\n");
+        assert_eq!(engine::inspect_keys(crlf.as_bytes(), now()).unwrap().len(), 1);
+    }
+}
+
 /// Armor headers may carry Latin-1 (old GnuPG `Comment:` lines).
 #[test]
 fn latin1_armor_header_is_accepted() {
@@ -256,6 +277,13 @@ fn a_revoked_key_signs_nothing_valid() {
     cert.details.revocation_signatures.push(revocation);
     let armored = armor_public(&cert);
     assert_eq!(engine::inspect_keys(&armored, now()).unwrap()[0].validity, Validity::Revoked);
+    let neutralized = [b"Revocation certificate:\n:".as_slice(), &armored].concat();
+    assert_eq!(engine::inspect_keys(&neutralized, now()), Err(EngineError::Malformed));
+    assert_eq!(engine::import_public(&neutralized, now()).err(), Some(EngineError::Malformed));
+    let mixed = [public_armor(&alice), neutralized].concat();
+    let imported = engine::import_public(&mixed, now()).unwrap();
+    assert_eq!(imported.keys.len(), 1);
+    assert_eq!(imported.keys[0].validity, Validity::Valid);
     let data = b"payload";
     let result = engine::verify_detached(data, &detached(&alice, "", data), &armored, now()).unwrap();
     assert!(key_not_valid(&result), "{result:?}");

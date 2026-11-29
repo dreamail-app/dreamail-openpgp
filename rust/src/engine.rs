@@ -193,12 +193,16 @@ pub fn read_keys(data: &[u8]) -> Result<(Vec<SignedPublicKey>, Vec<SignedSecretK
     if data.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok((public, secret));
     }
-    if looks_armored(data) {
+    if data[0] & 0x80 == 0 {
         // Several armored blocks may follow one another. Armor headers such
         // as `Comment:` may be Latin-1; only the base64 lines matter, so the
         // text is read lossily.
         let text = String::from_utf8_lossy(data);
-        for block in split_armor_blocks(&text) {
+        let blocks = split_armor_blocks(&text);
+        if blocks.is_empty() {
+            return Err(EngineError::Malformed);
+        }
+        for block in blocks {
             let (keys, _) = PublicOrSecret::from_armor_many(Cursor::new(block.as_bytes()))
                 .map_err(|_| EngineError::Malformed)?;
             for key in keys {
@@ -206,7 +210,8 @@ pub fn read_keys(data: &[u8]) -> Result<(Vec<SignedPublicKey>, Vec<SignedSecretK
             }
         }
     } else {
-        let (keys, _) = PublicOrSecret::from_reader_many(Cursor::new(data))
+        // Do not let rPGP auto-detect armor and bypass the line-boundary check.
+        let keys = PublicOrSecret::from_bytes_many(Cursor::new(data))
             .map_err(|_| EngineError::Malformed)?;
         for key in keys {
             push_key(key.map_err(|_| EngineError::Malformed)?, &mut public, &mut secret);
