@@ -49,4 +49,26 @@ DMResult dm_pgp_import_public(const uint8_t *data, size_t data_len, int64_t now_
 DMResult dm_pgp_import_secret(const uint8_t *data, size_t data_len, int64_t now_unix);
 void dm_pgp_free(DMResult result);
 
+// Outbound policy v1. DMInput is borrowed for one synchronous call. A null
+// pointer is valid only with len == 0. Options are UTF-8 JSON, schema_version
+// defaults to 1. Unknown fields and unsupported versions are errors.
+typedef struct { const uint8_t *ptr; size_t len; } DMInput;
+typedef struct {
+    DMBuffer json;
+    DMBuffer public_key;
+    DMBuffer secret_key;
+    DMBuffer revocation;
+} DMKeyMaterialResult;
+
+DMResult dm_pgp_capabilities(void);
+DMKeyMaterialResult dm_pgp_generate_key(DMInput options, DMInput passphrase, int64_t now_unix);
+void dm_pgp_free_key_material(DMKeyMaterialResult result);
+DMResult dm_pgp_sign_detached(DMInput data, DMInput certs, DMInput secret,
+                              DMInput passphrase, DMInput options, int64_t now_unix);
+DMResult dm_pgp_plan_encryption(DMInput certs, DMInput options, int64_t now_unix);
+DMResult dm_pgp_encrypt(DMInput data, DMInput certs, DMInput options, int64_t now_unix);
+DMResult dm_pgp_sign_encrypt(DMInput data, DMInput certs, DMInput options,
+                             DMInput secret, DMInput passphrase,
+                             DMInput signing_options, int64_t now_unix);
+
 #endif

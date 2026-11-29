@@ -1,5 +1,5 @@
-//! Safe Rust side of DreaMail's OpenPGP engine (scope B): verify detached
-//! and cleartext signatures, decrypt, and read keys. Stateless: every call
+//! Safe Rust side of DreaMail's OpenPGP engine: incoming and outgoing
+//! operations, with cryptography delegated to rPGP. Stateless: every call
 //! receives the certificates and secret keys it may use; the app stores them
 //! (Keychain, encrypted database), not this crate.
 //!
@@ -12,12 +12,17 @@
 //! Nothing here logs. The process must not install a `log` logger: rPGP logs
 //! packet details at debug level.
 
+pub mod outbound;
+
 use std::io::{BufReader, Cursor, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature,
-    Edata, Esk, Message, PublicOrSecret, SignedPublicKey, SignedSecretKey, TheRing,
+    CompressedDataReader, Edata, Esk, Message, MessageReader, PublicOrSecret, SignedPublicKey,
+    SignedSecretKey, TheRing,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
@@ -42,6 +47,16 @@ pub const CLOCK_SKEW_SECS: u64 = 600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineError {
+    InvalidOptions,
+    PolicyViolation,
+    KeyExpired,
+    KeyRevoked,
+    NoSigningKey,
+    NoEncryptionKey,
+    BadPassphrase,
+    RecipientKeyNotAccepted,
+    NoCommonAlgorithm,
+    RandomnessUnavailable,
     Malformed,
     NoSecretKey,
     PassphraseRequired,
@@ -70,6 +85,9 @@ pub enum Validity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeySummary {
+    pub algorithm: String,
+    pub version: u8,
+    pub subkeys: Vec<outbound::SubkeySummary>,
     pub fingerprint: String,
     pub user_ids: Vec<String>,
     pub has_secret: bool,
@@ -123,7 +141,7 @@ pub fn system_time(unix_secs: i64) -> Result<SystemTime, EngineError> {
     if unix_secs <= 0 {
         return Err(EngineError::Internal);
     }
-    Ok(UNIX_EPOCH + std::time::Duration::from_secs(unix_secs as u64))
+    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix_secs as u64)).ok_or(EngineError::Internal)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -291,6 +309,35 @@ fn issued_by(sig: &Signature, key: &impl KeyDetails) -> bool {
         || sig.issuer_key_id().iter().any(|k| k.as_ref() == key_id.as_ref())
 }
 
+/// A data signature's issuer subpackets, read once: rPGP rebuilds the list
+/// from all subpackets on every call, and a signature is matched against
+/// every key given.
+struct Issuers {
+    fingerprints: Vec<Vec<u8>>,
+    key_ids: Vec<Vec<u8>>,
+}
+
+/// More issuer subpackets than any real signature carries.
+const MAX_ISSUERS: usize = 8;
+/// Keys a signature is tried against before it is `Bad`.
+const MAX_VERIFY_ATTEMPTS: usize = 4;
+
+impl Issuers {
+    fn of(sig: &Signature) -> Option<Self> {
+        let fingerprints: Vec<Vec<u8>> =
+            sig.issuer_fingerprint().iter().map(|f| f.as_bytes().to_vec()).collect();
+        let key_ids: Vec<Vec<u8>> = sig.issuer_key_id().iter().map(|k| k.as_ref().to_vec()).collect();
+        (fingerprints.len() + key_ids.len() <= MAX_ISSUERS).then_some(Issuers { fingerprints, key_ids })
+    }
+
+    fn name(&self, key: &impl KeyDetails) -> bool {
+        let fingerprint = key.fingerprint();
+        let key_id = key.legacy_key_id();
+        self.fingerprints.iter().any(|f| f.as_slice() == fingerprint.as_bytes())
+            || self.key_ids.iter().any(|k| k.as_slice() == key_id.as_ref())
+    }
+}
+
 fn created(sig: &Signature) -> u64 {
     sig.created().map(secs).unwrap_or(0)
 }
@@ -345,8 +392,13 @@ struct Cert<'a> {
     users: Vec<(&'a pgp::types::SignedUser, bool)>,
     validity: Validity,
     expires: Option<u64>,
-    /// The primary key may sign data (sign flag in its newest self-signature).
-    primary_signs: bool,
+    /// Every verified self-signature of a bound, unrevoked user ID, and
+    /// every direct-key signature: the newest one in force at the time of a
+    /// check says whether the primary key may sign data.
+    grants: Vec<&'a Signature>,
+    fingerprint: pgp::types::Fingerprint,
+    /// Another copy of this primary key in the same list is not broken.
+    sound_copy: bool,
 }
 
 impl<'a> Cert<'a> {
@@ -363,7 +415,8 @@ impl<'a> Cert<'a> {
     /// - Ed448/X448 primary keys are `Unsupported`.
     fn new(cert: &'a SignedPublicKey) -> Self {
         let mut this = Cert { cert, users: Vec::new(), validity: Validity::Broken,
-                              expires: None, primary_signs: false };
+                              expires: None, grants: Vec::new(),
+                              fingerprint: cert.primary_key.fingerprint(), sound_copy: false };
         if refused_algorithm(cert.primary_key.algorithm()) {
             this.validity = Validity::Unsupported;
             return this;
@@ -371,7 +424,7 @@ impl<'a> Cert<'a> {
         let primary = &cert.primary_key;
         let mut newest: Vec<&Signature> = Vec::new();
         for user in &cert.details.users {
-            let mut bound: Option<&Signature> = None;
+            let mut certifications: Vec<&Signature> = Vec::new();
             let mut revoked = false;
             for sig in user.signatures.iter().filter(|s| issued_by(s, primary)) {
                 if !self_hash_ok(sig)
@@ -381,14 +434,15 @@ impl<'a> Cert<'a> {
                 }
                 if sig.typ() == Some(SignatureType::CertRevocation) {
                     revoked = true;
-                } else if bound.is_none_or(|b| created(sig) > created(b)) {
-                    bound = Some(sig);
+                } else {
+                    certifications.push(sig);
                 }
             }
-            if let Some(binding) = bound {
+            if let Some(binding) = certifications.iter().copied().max_by_key(|s| created(s)) {
                 this.users.push((user, revoked));
                 if !revoked {
                     newest.push(binding);
+                    this.grants.extend(certifications);
                 }
             }
         }
@@ -400,6 +454,7 @@ impl<'a> Cert<'a> {
             if !self_hash_ok(sig) || sig.verify_key(primary).is_err() {
                 return this;
             }
+            this.grants.push(sig);
             if newest_direct.is_none_or(|d| created(sig) > created(d)) {
                 newest_direct = Some(sig);
             }
@@ -414,11 +469,6 @@ impl<'a> Cert<'a> {
             .filter(|d| *d != 0)
             .map(|d| key_created + d)
             .min();
-        // The newest self-signature overall carries the current key flags.
-        this.primary_signs = newest
-            .iter()
-            .max_by_key(|s| created(s))
-            .is_some_and(|s| s.key_flags().sign());
         // Every revocation is tried against the primary key, whatever issuer
         // it names (an issuer subpacket is not authenticated).
         let revoked = cert.details.revocation_signatures.iter()
@@ -436,7 +486,10 @@ impl<'a> Cert<'a> {
 
     fn summary(&self, has_secret: bool, now: SystemTime) -> KeySummary {
         KeySummary {
-            fingerprint: hex(self.cert.primary_key.fingerprint().as_bytes()),
+            algorithm: outbound::algorithm_name(self.cert.primary_key.algorithm()),
+            version: self.cert.primary_key.version().into(),
+            subkeys: outbound::inspect_subkeys(self.cert, now),
+            fingerprint: hex(self.fingerprint.as_bytes()),
             user_ids: self.users.iter()
                 .filter(|(_, revoked)| !revoked)
                 .filter_map(|(u, _)| u.id.as_str().map(str::to_owned))
@@ -451,41 +504,86 @@ impl<'a> Cert<'a> {
     /// Keys that may have issued `sig` (by issuer subpacket), each with
     /// whether it may sign data now. A subkey may sign only if its newest
     /// verifying binding carries the sign flag, it has no verifying
-    /// revocation, and that binding's expiry has not passed.
-    fn candidates(&self, sig: &Signature, now: SystemTime) -> Vec<Candidate<'a>> {
+    /// revocation, and that binding's expiry has not passed. The
+    /// signature granting signing (newest self-signature, or binding) must
+    /// itself be in force at `now`. A subkey whose newest binding lacks the
+    /// sign flag or a verifying back-signature (the subkey's consent to this
+    /// primary, RFC 9580 5.2.1) is not tied to this certificate for signing
+    /// at all, so its signatures are never attributed to this certificate.
+    fn candidates(&self, issuers: &Issuers, now: SystemTime) -> Vec<Candidate<'a>> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
-        if issued_by(sig, primary) {
-            out.push(Candidate { key: SigningKey::Primary(primary), usable: self.primary_signs });
+        if issuers.name(primary) {
+            // The newest self-signature already made carries the current key
+            // flags; one dated beyond the clock skew is not yet in effect.
+            let usable = self
+                .grants
+                .iter()
+                .filter(|g| created(g) <= now_secs(now) + CLOCK_SKEW_SECS)
+                .max_by_key(|g| created(g))
+                .is_some_and(|g| g.key_flags().sign() && in_force(g, now, CLOCK_SKEW_SECS));
+            out.push(Candidate { key: SigningKey::Primary(primary), usable });
         }
-        for sub in &self.cert.public_subkeys {
-            if !issued_by(sig, &sub.key) {
+        // The same subkey may be listed more than once: it is judged once, on
+        // the signatures of all its listings, so a revocation in any applies.
+        let matching: Vec<_> = self.cert.public_subkeys.iter()
+            .filter(|sub| issuers.name(&sub.key))
+            .map(|sub| (sub, sub.key.fingerprint()))
+            .collect();
+        let mut seen = Vec::new();
+        for (index, (sub, fingerprint)) in matching.iter().enumerate() {
+            if seen.contains(&fingerprint) {
                 continue;
             }
+            seen.push(fingerprint);
             let mut newest: Option<&Signature> = None;
             let mut revoked = false;
-            for s in &sub.signatures {
+            let listings = matching[index..].iter().filter(|(_, f)| f == fingerprint);
+            for s in listings.flat_map(|(o, _)| &o.signatures) {
                 if !self_hash_ok(s) || s.verify_subkey_binding(primary, &sub.key).is_err() {
                     continue;
                 }
                 match s.typ() {
                     Some(SignatureType::SubkeyRevocation) => revoked = true,
+                    // A binding dated beyond the clock skew is not yet in effect.
                     Some(SignatureType::SubkeyBinding)
-                        if newest.is_none_or(|n| created(s) > created(n)) => newest = Some(s),
+                        if created(s) <= now_secs(now) + CLOCK_SKEW_SECS
+                            && newest.is_none_or(|n| created(s) > created(n)) => newest = Some(s),
                     _ => {}
                 }
             }
             let Some(binding) = newest else { continue };
+            if !binding.key_flags().sign()
+                || !binding.embedded_signature().is_some_and(|back| {
+                    self_hash_ok(back) && back.verify_primary_key_binding(&sub.key, primary).is_ok()
+                })
+            {
+                continue;
+            }
             let expired = binding
                 .key_expiration_time()
                 .map(|d| u64::from(d.as_secs()))
                 .filter(|d| *d != 0)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
-            let usable = binding.key_flags().sign() && !revoked && !expired;
+            let usable = !revoked && !expired
+                && in_force(binding, now, CLOCK_SKEW_SECS);
             out.push(Candidate { key: SigningKey::Subkey(&sub.key), usable });
         }
         out
     }
+}
+
+/// A signature is in force at `now`: it has a creation time, no later than
+/// `skew` seconds ahead, and its own expiry (if any) has not passed.
+fn in_force(sig: &Signature, now: SystemTime, skew: u64) -> bool {
+    let made = created(sig);
+    let now_s = now_secs(now);
+    made > 0
+        && made <= now_s + skew
+        && !sig
+            .signature_expiration_time()
+            .map(|d| u64::from(d.as_secs()))
+            .is_some_and(|d| d != 0 && now_s >= made + d)
 }
 
 // MARK: - Signatures
@@ -512,41 +610,70 @@ fn check_signature(
     if !data_hash_ok(sig) {
         return SignatureResult::Unsupported;
     }
+    // The first certificate holding a verifying candidate decides. Another
+    // primary cannot claim a signing subkey (that takes the subkey's own
+    // back-signature), so only copies of the signer's own certificate can
+    // compete, and the caller's order (its current copy first) decides.
+    let Some(issuers) = Issuers::of(sig) else { return SignatureResult::Bad };
     let mut issuer_known = false;
+    // Each attempt hashes the whole signed data: a signature naming many
+    // keys must not multiply that. Two copies of one key cost two.
+    let mut attempts = 0;
     for cert in certs {
-        let candidates = cert.candidates(sig, now);
+        let candidates = cert.candidates(&issuers, now);
         if candidates.is_empty() {
             continue;
         }
         issuer_known = true;
-        let Some(candidate) = candidates.into_iter().find(|c| verify(c.key)) else { continue };
-        if refused_algorithm(candidate.key.algorithm()) || cert.validity == Validity::Unsupported {
-            return SignatureResult::Unsupported;
+        // A broken certificate around another's key packet (say, Alice's
+        // subkey re-tagged as a primary) decides nothing. A broken copy of a
+        // key that also has a sound copy still decides: it may hold the
+        // revocation the sound copy lacks.
+        if cert.validity == Validity::Broken
+            && !cert.sound_copy
+        {
+            continue;
         }
-        let made = created(sig);
-        let now_s = now_secs(now);
-        if made == 0 || made < candidate.key.created() || made > now_s + CLOCK_SKEW_SECS {
-            return SignatureResult::Bad;
-        }
-        let signature_expired = sig
-            .signature_expiration_time()
-            .map(|d| u64::from(d.as_secs()))
-            .filter(|d| *d != 0)
-            .is_some_and(|d| now_s >= made + d);
-        let summary = cert.summary(false, now);
-        return match summary.validity {
-            Validity::Broken => SignatureResult::Bad,
-            Validity::Unsupported => SignatureResult::Unsupported,
-            Validity::Valid if candidate.usable && !signature_expired => {
-                SignatureResult::Good { signer: summary }
+        for candidate in candidates {
+            attempts += 1;
+            if attempts > MAX_VERIFY_ATTEMPTS {
+                return SignatureResult::Bad;
             }
-            _ => SignatureResult::KeyNotValid { signer: summary },
-        };
+            if verify(candidate.key) {
+                return judge(sig, cert, &candidate, now);
+            }
+        }
     }
     if issuer_known {
         SignatureResult::Bad
     } else {
         SignatureResult::UnknownKey { key_id: issuer_label(sig) }
+    }
+}
+
+/// A signature whose maths verified under `candidate` of `cert`.
+fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: SystemTime) -> SignatureResult {
+    if refused_algorithm(candidate.key.algorithm()) || cert.validity == Validity::Unsupported {
+        return SignatureResult::Unsupported;
+    }
+    let made = created(sig);
+    let now_s = now_secs(now);
+    if made == 0 || made < candidate.key.created() || made > now_s + CLOCK_SKEW_SECS {
+        return SignatureResult::Bad;
+    }
+    let signature_expired = sig
+        .signature_expiration_time()
+        .map(|d| u64::from(d.as_secs()))
+        .filter(|d| *d != 0)
+        .is_some_and(|d| now_s >= made + d);
+    let summary = cert.summary(false, now);
+    match summary.validity {
+        Validity::Broken => SignatureResult::Bad,
+        Validity::Unsupported => SignatureResult::Unsupported,
+        Validity::Valid if candidate.usable && !signature_expired => {
+            SignatureResult::Good { signer: summary }
+        }
+        _ => SignatureResult::KeyNotValid { signer: summary },
     }
 }
 
@@ -556,12 +683,27 @@ fn capped<T: PartialEq>(items: Vec<T>) -> Result<Vec<T>, EngineError> {
     for item in items {
         if !out.contains(&item) {
             out.push(item);
+            if out.len() > MAX_SIGNATURES {
+                return Err(EngineError::Malformed);
+            }
         }
     }
-    if out.len() > MAX_SIGNATURES {
-        return Err(EngineError::Malformed);
-    }
     Ok(out)
+}
+
+/// Certificates as the signature checks see them, each knowing whether a
+/// sound copy of its primary key is also in the list (computed once).
+fn cert_list(public: &[SignedPublicKey]) -> Vec<Cert<'_>> {
+    let mut certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
+    let sound: std::collections::HashSet<Vec<u8>> = certs
+        .iter()
+        .filter(|c| c.validity != Validity::Broken)
+        .map(|c| c.fingerprint.as_bytes().to_vec())
+        .collect();
+    for cert in &mut certs {
+        cert.sound_copy = sound.contains(cert.fingerprint.as_bytes());
+    }
+    certs
 }
 
 fn parse_certs(certs: &[u8]) -> Result<Vec<SignedPublicKey>, EngineError> {
@@ -580,26 +722,35 @@ pub fn verify_detached(
     check_size(data)?;
     check_size(signature)?;
     let certs = parse_certs(certs)?;
-    let certs: Vec<Cert<'_>> = certs.iter().map(Cert::new).collect();
+    let certs = cert_list(&certs);
     let sigs: Vec<DetachedSignature> = if looks_armored(signature) {
         // Several armored blocks may follow one another.
         let text = String::from_utf8_lossy(signature);
         let mut all = Vec::new();
-        for block in split_armor_blocks(&text).into_iter().take(MAX_SIGNATURES * 4) {
+        for (index, block) in split_armor_blocks(&text).into_iter().enumerate() {
+            if index >= MAX_SIGNATURES * 4 {
+                return Err(EngineError::Malformed);
+            }
             let (iter, _) = DetachedSignature::from_armor_many(Cursor::new(block.into_bytes()))
                 .map_err(|_| EngineError::Malformed)?;
-            for sig in iter.take(MAX_SIGNATURES * 4) {
+            for sig in iter.take(MAX_SIGNATURES * 4 + 1) {
                 all.push(sig.map_err(|_| EngineError::Malformed)?);
+                if all.len() > MAX_SIGNATURES * 4 {
+                    return Err(EngineError::Malformed);
+                }
             }
         }
         all
     } else {
         DetachedSignature::from_bytes_many(BufReader::new(Cursor::new(signature)))
             .map_err(|_| EngineError::Malformed)?
-            .take(MAX_SIGNATURES * 4)
+            .take(MAX_SIGNATURES * 4 + 1)
             .collect::<Result<_, _>>()
             .map_err(|_| EngineError::Malformed)?
     };
+    if sigs.len() > MAX_SIGNATURES * 4 {
+        return Err(EngineError::Malformed);
+    }
     let sigs = capped(sigs)?;
     if sigs.is_empty() {
         return Err(EngineError::Malformed);
@@ -616,7 +767,7 @@ pub fn verify_detached(
 pub fn verify_cleartext(message: &[u8], certs: &[u8], now: SystemTime) -> Result<Cleartext, EngineError> {
     check_size(message)?;
     let certs = parse_certs(certs)?;
-    let certs: Vec<Cert<'_>> = certs.iter().map(Cert::new).collect();
+    let certs = cert_list(&certs);
     let (msg, _) = CleartextSignedMessage::from_armor(Cursor::new(message))
         .map_err(|_| EngineError::Malformed)?;
     let text = msg.signed_text();
@@ -647,7 +798,7 @@ pub fn decrypt(
     }
     let mut public = parse_certs(certs)?;
     public.extend(secrets.iter().map(|k| k.to_public_key()));
-    let certs: Vec<Cert<'_>> = public.iter().map(Cert::new).collect();
+    let certs = cert_list(&public);
 
     let source = BufReader::new(Cursor::new(message));
     let parsed = if looks_armored(message) {
@@ -659,21 +810,27 @@ pub fn decrypt(
     let addressed = recipients(&parsed, &secrets)?;
 
     let password = Password::from(passphrase);
-    let ring = TheRing {
-        secret_keys: secrets.iter().collect(),
-        key_passwords: secrets.iter().map(|_| &password).collect(),
-        decrypt_options: decryption_options(),
-        ..Default::default()
-    };
+    let ring = decryption_ring(&secrets, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
     // Compressed, or signed-then-compressed, possibly nested a few times.
-    for _ in 0..4 {
-        if !(decrypted.is_compressed() || decrypted.is_signed()) {
-            break;
+    // rPGP reports failures seen while it parses our layers' trailing data
+    // only as "unexpected trailing bytes", so the layers note what they were.
+    let state = Arc::new(LayerState::default());
+    let layer_error = |e: &PgpError| {
+        if state.too_large.load(Ordering::Relaxed) {
+            EngineError::TooLarge
+        } else if state.integrity.load(Ordering::Relaxed) {
+            EngineError::NotIntegrityProtected
+        } else {
+            content_error(e, addressed.gnupg_aead)
         }
-        decrypted = decrypted.decompress().map_err(|e| content_error(&e, addressed.gnupg_aead))?;
+    };
+    decrypted = unpack(decrypted, &state, 4).map_err(|e| layer_error(&e))?;
+    // Before any plaintext is hashed: rPGP hashes it once per signature.
+    if signature_count(&decrypted) > MAX_SIGNATURES {
+        return Err(EngineError::Malformed);
     }
     let mut plaintext = Zeroizing::new(Vec::new());
     // For SEIPD v1 rPGP checks the MDC before releasing plaintext; for SEIPD
@@ -683,18 +840,14 @@ pub fn decrypt(
     (&mut decrypted)
         .take(MAX_PLAINTEXT + 1)
         .read_to_end(&mut plaintext)
-        .map_err(|e| content_error(&e.into(), addressed.gnupg_aead))?;
+        .map_err(|e| layer_error(&e.into()))?;
     if plaintext.len() as u64 > MAX_PLAINTEXT {
         return Err(EngineError::TooLarge);
     }
 
     let mut signatures = Vec::new();
     if let Message::Signed { reader, .. } = &decrypted {
-        let count = reader.num_signatures();
-        if count > MAX_SIGNATURES {
-            return Err(EngineError::Malformed);
-        }
-        for index in 0..count {
+        for index in 0..reader.num_signatures() {
             let Some(sig) = reader.signature(index).cloned() else { continue };
             signatures.push(check_signature(&sig, &certs, now, |key| {
                 decrypted.verify_nested_explicit(index, key.as_dyn()).is_ok()
@@ -702,6 +855,154 @@ pub fn decrypt(
         }
     }
     Ok(Decryption { integrity_protected: true, signatures, plaintext })
+}
+
+/// Signature and one-pass signature packets in all signed layers.
+fn signature_count(message: &Message<'_>) -> usize {
+    match message {
+        Message::Signed { reader, .. } => reader.num_signatures() + signature_count(reader.get_ref()),
+        _ => 0,
+    }
+}
+
+/// Bytes rPGP may parse from a decompressed layer before it reaches the
+/// layer's data: room for `MAX_SIGNATURES` large signature packets.
+const MAX_PRELUDE: u64 = 1024 * 1024;
+
+/// Decompresses every compressed layer, including one under signatures.
+/// rPGP keeps every signature packet it parses ahead of the data, and
+/// compression lets a small message expand into millions of them; so each
+/// decompressed layer is parsed from a reader that allows `MAX_PRELUDE`
+/// bytes until the layer's message is built, then the plaintext limit.
+fn unpack<'a>(message: Message<'a>, state: &Arc<LayerState>, depth: u8) -> pgp::errors::Result<Message<'a>> {
+    match message {
+        Message::Compressed { reader, .. } => {
+            if depth == 0 {
+                return Err(PgpError::Message { message: "too deeply nested".into(),
+                                               backtrace: None });
+            }
+            let left = Arc::new(AtomicU64::new(MAX_PRELUDE));
+            let source = Budget { inner: reader.decompress()?, left: left.clone(),
+                                  state: state.clone(), finished: false };
+            let inner = Message::from_bytes(BufReader::new(source))?;
+            left.store(MAX_PLAINTEXT + MAX_PRELUDE, Ordering::Relaxed);
+            unpack(inner, state, depth - 1)
+        }
+        // Signed layers sit between compressed ones, so only those count
+        // towards `depth`.
+        Message::Signed { mut reader, is_nested } => {
+            let inner = std::mem::replace(reader.get_mut(), placeholder()?);
+            *reader.get_mut() = unpack(inner, state, depth)?;
+            Ok(Message::Signed { reader, is_nested })
+        }
+        other => Ok(other),
+    }
+}
+
+/// An empty literal message, to hold a place while a layer is swapped.
+fn placeholder() -> pgp::errors::Result<Message<'static>> {
+    const EMPTY_LITERAL: &[u8] = &[0xCB, 6, b'b', 0, 0, 0, 0, 0];
+    Message::from_bytes(Cursor::new(EMPTY_LITERAL))
+}
+
+/// A decompressed layer that fails once `left` bytes have been read, and
+/// says so. At its end it finishes the enclosing stream as rPGP's own
+/// decompression does: the rest of the compressed packet is drained, then
+/// only padding-like packets may follow, read to the end of the enclosing
+/// data, so that the encrypted packet's final integrity check runs.
+#[derive(Debug)]
+struct Budget<'a> {
+    inner: CompressedDataReader<MessageReader<'a>>,
+    left: Arc<AtomicU64>,
+    state: Arc<LayerState>,
+    finished: bool,
+}
+
+/// What made a decompressed layer fail, shared by all layers of a message.
+#[derive(Debug, Default)]
+struct LayerState {
+    too_large: AtomicBool,
+    integrity: AtomicBool,
+}
+
+impl Budget<'_> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        if std::mem::replace(&mut self.finished, true) {
+            return Ok(());
+        }
+        self.drain_enclosing().inspect_err(|e| {
+            let integrity = e.get_ref().is_some_and(|inner| {
+                inner.downcast_ref::<PgpError>().is_some_and(|p| matches!(cause(p), Cause::Mdc | Cause::Aead(_)))
+                    || inner.is::<pgp::crypto::aead::Error>()
+            });
+            if integrity {
+                self.state.integrity.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    fn drain_enclosing(&mut self) -> std::io::Result<()> {
+        let body = self.inner.get_mut();
+        std::io::copy(body, &mut std::io::sink())?;
+        let enclosing = body.get_mut();
+        only_padding(&mut *enclosing)?;
+        // Directly inside the encrypted packet: also what follows that packet.
+        if let MessageReader::Edata(edata) = enclosing {
+            only_padding(edata.get_mut().get_mut())?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads `source` to its end, accepting only padding-like packets.
+fn only_padding(source: impl std::io::BufRead) -> std::io::Result<()> {
+    let mut parser = pgp::packet::PacketParser::new(source);
+    while let Some(packet) = parser.next_ref() {
+        let mut packet = packet.map_err(std::io::Error::other)?;
+        match packet.packet_header().tag() {
+            Tag::Padding | Tag::Marker | Tag::UnassignedNonCritical(_) | Tag::Experimental(_) => {
+                std::io::copy(&mut packet, &mut std::io::sink())?;
+            }
+            _ => return Err(std::io::Error::other("unexpected packet after the message data")),
+        }
+    }
+    Ok(())
+}
+
+impl Read for Budget<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let left = self.left.load(Ordering::Relaxed);
+        if left == 0 {
+            // Only fail if more data really follows.
+            let mut probe = [0u8; 1];
+            if self.inner.read(&mut probe)? == 0 {
+                self.finish()?;
+                return Ok(0);
+            }
+            self.state.too_large.store(true, Ordering::Relaxed);
+            return Err(std::io::Error::other("decompressed layer too large"));
+        }
+        let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            self.finish()?;
+        }
+        self.left.fetch_sub(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
+    TheRing {
+        secret_keys: secrets.iter().collect(),
+        // rPGP tries every candidate password for each matching key.
+        key_passwords: vec![password],
+        decrypt_options: decryption_options(),
+        ..Default::default()
+    }
 }
 
 /// What rPGP may decrypt besides SEIPD v1 and v2: GnuPG's OCB Encrypted
@@ -841,5 +1142,98 @@ fn cause(error: &PgpError) -> Cause<'_> {
             }
         }
         _ => Cause::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn distinct_signature_limit_stops_comparisons_at_the_first_excess_item() {
+        struct Item(usize, Arc<AtomicUsize>);
+        impl PartialEq for Item {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0 == other.0
+            }
+        }
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let items = (0..100).map(|i| Item(i, comparisons.clone())).collect();
+        assert!(matches!(capped(items), Err(EngineError::Malformed)));
+        assert_eq!(
+            comparisons.load(Ordering::Relaxed),
+            MAX_SIGNATURES * (MAX_SIGNATURES + 1) / 2
+        );
+        assert_eq!(capped(vec![1; 100]).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn multi_certificate_ring_tries_a_wrong_password_once_per_matching_key() {
+        use pgp::composed::{
+            EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder, SubkeyParamsBuilder,
+        };
+        use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        let keys: Vec<_> = ["Alice", "Bob"]
+            .into_iter()
+            .map(|uid| {
+                SecretKeyParamsBuilder::default()
+                    .key_type(KeyType::Ed25519Legacy)
+                    .can_certify(true)
+                    .primary_user_id(uid.into())
+                    .passphrase(Some("correct".into()))
+                    .subkeys(vec![SubkeyParamsBuilder::default()
+                        .key_type(KeyType::ECDH(
+                            pgp::crypto::ecc_curve::ECCCurve::Curve25519Legacy,
+                        ))
+                        .can_encrypt(EncryptionCaps::All)
+                        .passphrase(Some("correct".into()))
+                        .build()
+                        .unwrap()])
+                    .build()
+                    .unwrap()
+                    .generate(rand::thread_rng())
+                    .unwrap()
+            })
+            .collect();
+        let public = keys[0].to_public_key();
+        let mut builder = MessageBuilder::from_bytes("", &b"secret"[..])
+            .seipd_v1(rand::thread_rng(), SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(rand::thread_rng(), &public.public_subkeys[0])
+            .unwrap();
+        let ciphertext = builder.to_vec(rand::thread_rng()).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let password = Password::from(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Zeroizing::new(b"wrong".to_vec())
+        });
+        let message = Message::from_bytes(Cursor::new(&ciphertext)).unwrap();
+        assert!(message
+            .decrypt_the_ring(decryption_ring(&keys, &password), true)
+            .is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let bundle = keys
+            .iter()
+            .flat_map(|k| k.to_armored_bytes(ArmorOptions::default()).unwrap())
+            .collect::<Vec<_>>();
+        for pw in [b"wrong".as_slice(), b""] {
+            assert_eq!(
+                decrypt(&ciphertext, &bundle, pw, b"", SystemTime::now()),
+                Err(EngineError::PassphraseRequired)
+            );
+        }
+        assert_eq!(
+            decrypt(&ciphertext, &bundle, b"correct", b"", SystemTime::now())
+                .unwrap()
+                .plaintext
+                .as_slice(),
+            b"secret"
+        );
     }
 }

@@ -6,7 +6,8 @@ for macOS (arm64 and x86_64) that SwiftPM fetches as a `binaryTarget`.
 
 - Verify signatures (PGP/MIME detached and
 cleartext), decrypt, read and import keys.
-- Nothing here signs, encrypts or generates keys.
+- Generate protected v6 keys, sign, and encrypt outgoing messages (outbound policy v1).
+- [Outbound API, defaults and Swift integration](docs/OUTBOUND.md).
 - The Swift side (`RPGPEngine`, conforming to DreaMail's
 `OpenPGPEngine`) and the `DREAMAIL_PGP` build switch live in DreaMail.
 
@@ -115,8 +116,24 @@ rPGP leaves to the application.
 **Limits**
 - Input: 48 MiB.
 - Plaintext after decompression: 64 MiB, which stops compression bombs.
-- 16 signatures per message, with duplicates removed.
+- 16 signatures per message, with duplicates removed. Detached verification
+  accepts at most 64 signature packets in total (binary or armored) and 64
+  armor blocks; excess input is an error, never a silently ignored suffix.
 - 32 session-key packets.
+
+**Signers**
+- A signing subkey counts only with the sign flag and a verifying
+  back-signature, so no other certificate can claim it; the binding or
+  self-signature granting signing must be in force (not expired, not dated
+  beyond the 10-minute clock skew).
+- Give each certificate once, current copy first: when a key appears more
+  than once, the first copy that holds the signing key decides. `decrypt`
+  puts the caller's certificates before the secret keys' own copies.
+- Inside encrypted content, each decompressed layer may hold at most 1 MiB
+  of packets before its data, and what follows the compressed packet is
+  still read to the end and authenticated (only padding may follow).
+  Signature packets directly inside the encrypted packet are bounded only by
+  the 48 MiB input.
 
 **Import**
 - Public import stores only certificates the engine parsed and checked,

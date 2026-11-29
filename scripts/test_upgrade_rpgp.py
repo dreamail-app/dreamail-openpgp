@@ -6,6 +6,10 @@ Run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 import datetime
 import importlib.util
 import unittest
+import tempfile
+import sys
+import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -79,6 +83,71 @@ class CheckModeTests(unittest.TestCase):
                 mock.patch("sys.stdout") as stdout:
             self.assertEqual(upgrade.main(["--check"]), 0)
         self.assertNotIn("0.21.1\n", "".join(c.args[0] for c in stdout.write.call_args_list))
+
+
+class NoChecksTests(unittest.TestCase):
+    def test_privileged_mode_gates_the_actual_lockfile_without_running_crate_code(self):
+        old = lock(("pgp", "0.21.1"))
+        new = lock(("pgp", "0.22.0")) + 'checksum = "expected"\n'
+        for problems in [[], ["young crate"], ["new crate"]]:
+            with self.subTest(problems=problems), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                crate = root / "rust"
+                crate.mkdir()
+                (crate / "deny.toml").write_text("")
+                manifest = crate / "Cargo.toml"
+                manifest.write_text('pgp = { version = "=0.21.1", default-features = false }\n')
+                lockfile = crate / "Cargo.lock"
+                lockfile.write_text(old)
+                toolchain = crate / "rust-toolchain.toml"
+                toolchain.write_text('[toolchain]\nchannel = "1.88.0"\n')
+                readme = root / "README.md"
+                readme.write_text("test")
+                for name, value in {"ROOT": root, "CRATE": crate, "CARGO_TOML": manifest,
+                                    "CARGO_LOCK": lockfile, "TOOLCHAIN": toolchain, "README": readme}.items():
+                    stack.enter_context(mock.patch.object(upgrade, name, value))
+                stack.enter_context(mock.patch.object(upgrade.subprocess, "run", side_effect=AssertionError("unexpected real subprocess")))
+                stack.enter_context(mock.patch.object(upgrade.urllib.request, "urlopen", side_effect=AssertionError("unexpected network access")))
+                stack.enter_context(mock.patch.object(upgrade.shutil, "which", return_value="fake-tool"))
+                stack.enter_context(mock.patch.object(upgrade, "crates_io", return_value={"version": {
+                    "yanked": False, "created_at": days_ago(10), "checksum": "expected", "license": "MIT",
+                }}))
+                stack.enter_context(mock.patch.object(upgrade, "git_tag", return_value=("tag", "commit")))
+                stack.enter_context(mock.patch.object(upgrade, "crate_vcs_commit", return_value="commit"))
+                stack.enter_context(mock.patch.object(upgrade, "update_readme"))
+                gate = stack.enter_context(mock.patch.object(upgrade, "young_or_new_crates", return_value=problems))
+                check = stack.enter_context(mock.patch.object(upgrade, "check", side_effect=AssertionError("crate check in privileged mode")))
+                commands = []
+
+                def out(command, cwd=root):
+                    commands.append(command)
+                    if command == ["git", "status", "--porcelain"]:
+                        return ""
+                    if command == ["git", "branch", "--show-current"]:
+                        return "deps/test"
+                    if command == ["cargo", "update", "-p", "pgp", "--precise", "0.22.0"]:
+                        lockfile.write_text(new)
+                        return ""
+                    if command == ["cargo", "fetch", "--locked"]:
+                        return ""
+                    if command == [sys.executable, str(root / "scripts" / "third_party_licenses.py")]:
+                        return "1 crates"
+                    raise AssertionError(command)
+
+                stack.enter_context(mock.patch.object(upgrade, "out", side_effect=out))
+                def run(command, *args, **kwargs):
+                    commands.append(command)
+                    self.assertEqual(command, ["cargo", "deny", "--version"])
+                    return subprocess.CompletedProcess(command, 0, stdout=upgrade.DENY_VERSION)
+                stack.enter_context(mock.patch.object(upgrade, "run", side_effect=run))
+                stack.enter_context(mock.patch("sys.stdout"))
+                stack.enter_context(mock.patch("sys.stderr"))
+                self.assertEqual(upgrade.main(["0.22.0", "--no-checks"]), 1 if problems else 0)
+                gate.assert_called_once_with(old, new)
+                check.assert_not_called()
+                self.assertNotIn("build", [part for command in commands for part in command])
+                report = (root / "build" / "rpgp-upgrade-0.22.0.md").read_text()
+                self.assertIn("--no-checks", report)
 
 
 if __name__ == "__main__":

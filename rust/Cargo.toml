@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "C ABI over rPGP for DreaMail: verify, decrypt and inspect keys (step 4B, scope B)"
+description = "C ABI over rPGP for DreaMail: incoming and outgoing OpenPGP with versioned policy"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
@@ -17,6 +17,7 @@ pgp = { version = "=0.21.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
+rand = "0.8.6"
 
 [profile.release]
 # No LTO: with it the static library's objects are LLVM bitcode from Rust's
@@ -28,9 +29,14 @@ codegen-units = 1
 strip = "debuginfo"
 opt-level = "s"
 
+# Proc-macro dylibs execute on the build host. Apple's strip can leave their
+# LINKEDIT string pool misaligned, so dyld cannot load them. Keep host build
+# tools unstripped; the shipped static library still strips debug information.
+[profile.release.build-override]
+strip = "none"
+
 [dev-dependencies]
 # Same versions rPGP itself uses; only for generating throwaway keys in tests.
-rand = "0.8.6"
 smallvec = "1.10.0"
 
 # Tests generate RSA keys: optimise dependencies in debug builds so that

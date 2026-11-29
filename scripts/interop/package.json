@@ -1,0 +1,6 @@
+{
+  "name": "dreamail-openpgp-interop-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "openpgp": "6.3.3" }
+}

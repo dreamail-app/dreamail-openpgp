@@ -7,14 +7,15 @@
 //! re-serialized keys travel in `data` only, which is zeroed when freed.
 //! Nothing is logged and nothing is kept between calls.
 //!
-//! Scope B (owner's decision): verify, decrypt, read and import keys.
-//! Nothing here signs or encrypts.
+//! Incoming and outbound operations. The app owns key storage, trust and MIME.
 //!
 //! `now_unix` is the caller's clock in seconds; zero or negative is refused
 //! (`internal`) rather than read as 1970, which would make every expired key
 //! look valid.
 
 pub mod engine;
+mod outbound_ffi;
+pub use outbound_ffi::*;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Once;
@@ -89,9 +90,13 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 /// Runs `f`, turning a panic into `internal`. The default panic hook would
 /// print the panic message (which can quote input) to stderr: it is
 /// replaced, once, by one that prints nothing.
-fn guarded(f: impl FnOnce() -> DMResult) -> DMResult {
+fn quiet_panics() {
     static QUIET: Once = Once::new();
     QUIET.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
+fn guarded(f: impl FnOnce() -> DMResult) -> DMResult {
+    quiet_panics();
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| err(EngineError::Internal))
 }
 

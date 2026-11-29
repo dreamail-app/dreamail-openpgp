@@ -12,8 +12,8 @@ change here is Standard (CI, dependencies, release, `engine.rs`).
 
 Rules specific to this repository:
 
-- Scope B only (verify, decrypt, read and import keys). Do not add signing,
-  encryption or key generation without the owner's decision.
+- Incoming and outbound OpenPGP operations (owner's decision, 28 November
+  2026). Outbound policy v1: v6 keys, SHA-256, AES-GCM; no legacy fallback.
 - Never write cryptography by hand: everything cryptographic is rPGP's. The
   policy in `rust/src/engine.rs` (algorithms, hashes, validity, limits) is
   ours and is reviewed as security-critical code.
