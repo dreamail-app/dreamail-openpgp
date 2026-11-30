@@ -47,8 +47,9 @@ rPGP leaves to the application.
 **Certificates**
 - Only self-signatures count. Each must verify with an accepted hash, and at
   least one user ID must be bound; otherwise the key is `broken`.
-- Third-party certifications are ignored. rPGP's own `verify_bindings` would
-  reject a key that carries one.
+- Third-party certifications are ignored in validation (rPGP's own
+  `verify_bindings` would reject a key that carries one) and dropped by
+  public import and certificate merging.
 - A user ID revoked by its owner is not listed.
 - Every key revocation is tried against the primary key, whatever issuer it
   names.
@@ -140,7 +141,9 @@ rPGP leaves to the application.
 
 **Import**
 - Public import stores only certificates the engine parsed and checked,
-  re-serialized; never the bytes handed in, and never secret material.
+  re-serialized; never the bytes handed in, and never secret material. It
+  keeps only the owner's signatures, with the same work budget and limits as
+  certificate merging (`docs/OUTBOUND.md`).
 - Secret import is a separate call: valid, supported keys only, still under
   their own passphrase.
 

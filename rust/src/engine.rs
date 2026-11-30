@@ -263,11 +263,21 @@ pub fn inspect_keys(data: &[u8], now: SystemTime) -> Result<Vec<KeySummary>, Eng
 /// Public halves of every key in `data` that may be kept (not broken, not
 /// an unsupported algorithm), re-serialized. Expired and revoked keys are
 /// kept: they still say who signed an old message, and that the key is
-/// revoked. Secret material is never part of the output.
+/// revoked. Secret material is never part of the output. Each certificate
+/// is filtered as `certificates::merge_certificates` filters its inputs:
+/// only the owner's signatures, within the same work budget and limits
+/// (a certificate over the limits is not kept).
 pub fn import_public(data: &[u8], now: SystemTime) -> Result<Import, EngineError> {
     let (public, secret) = read_keys(data)?;
-    let certs: Vec<SignedPublicKey> =
-        public.into_iter().chain(secret.iter().map(|k| k.to_public_key())).collect();
+    let mut too_large = false;
+    let mut certs = Vec::new();
+    for cert in public.into_iter().chain(secret.iter().map(|k| k.to_public_key())) {
+        match certificates::filtered(cert) {
+            Ok(cert) => certs.push(cert),
+            Err(EngineError::TooLarge) => too_large = true,
+            Err(error) => return Err(error),
+        }
+    }
     let mut keys = Vec::new();
     let mut armored = Zeroizing::new(Vec::new());
     for cert in &certs {
@@ -279,7 +289,7 @@ pub fn import_public(data: &[u8], now: SystemTime) -> Result<Import, EngineError
         keys.push(summary);
     }
     if keys.is_empty() {
-        return Err(EngineError::Malformed);
+        return Err(if too_large { EngineError::TooLarge } else { EngineError::Malformed });
     }
     Ok(Import { keys, armored })
 }

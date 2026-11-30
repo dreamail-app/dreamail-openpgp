@@ -96,20 +96,30 @@ in JSON. Persist the protected key and backup before enabling it for sending.
 
 Returns the union of exactly two public certificates for the same primary
 key packet. Accepts armored or binary input, including partial updates with
-only a revocation or a new binding. Rejects secret material, multiple keys,
-a different primary key and invalid owner signatures. It never accesses or
-modifies storage. Save the returned certificate only after checking success.
+only a revocation or a new binding. Rejects secret material, multiple keys
+and a different primary key. It never accesses or modifies storage. Save the
+returned certificate only after checking success.
 The result uses `keys` and `policy_version` in JSON and public armor in `data`;
 free it with `dm_pgp_free`. Errors return no certificate data.
 
 User IDs, attributes, subkeys and all their signatures are deduplicated by
 serialized packet body and sorted deterministically. Existing components and
 primary, user ID and subkey revocations survive stale reimports; revocations
-are never undone by newer bindings. Owner signatures must verify with the
-existing accepted-hash policy; signing subkeys also need a valid embedded
-back-signature. Third-party certifications are retained as opaque metadata,
-without introducing trust or designated-revoker support. A forged owner
-signature rejects the entire operation instead of modifying a stored copy.
+are never undone by newer bindings. Only owner signatures are kept: those
+that verify as made by the primary key with the existing accepted-hash policy
+(signing subkeys also need a valid embedded back-signature). Third-party
+certifications are dropped from both inputs, together with user IDs,
+attributes and subkeys left without an owner signature, before the union and
+before the size limits, so they can neither be stored nor exhaust the limits.
+No trust or designated-revoker support is introduced.
+
+Both inputs are treated as untrusted: a stored copy saved by an older release
+may carry added packets as well as the update. A signature that does not
+verify, or uses a rejected hash, is not the owner's and is dropped wherever it
+is, so no added packet can veto the merge. `dm_pgp_import_public` applies the
+same filter, work budget and limits to every certificate it keeps (one over
+the limits is not imported; `too_large` if none is left), so an import and any
+later merge always agree, including on revocation.
 
 Following [RFC 9580 §5.2.3.10](https://www.rfc-editor.org/rfc/rfc9580.html#name-self-signatures),
 newer owner signatures update expiry, including removing it. Primary expiry
@@ -121,10 +131,31 @@ expiry conflicts use the earliest finite expiry. Subkeys use their newest bindin
 Future-dated renewals are retained but are not yet effective. Expired/revoked
 certificates can be refreshed; their current status is returned in `keys`.
 
-Each input and the output is limited to 1 MiB, 128 components (user IDs,
-attributes and subkeys) and 256 signatures, checked before cryptographic
-verification on each input and again on the union. These limits also bound
-retained opaque metadata. Capabilities advertise `merge_certificates`.
+Each input over 1 MiB is `too_large` before parsing or any filter. Work on each input is then
+limited before anything is known about who made a signature: identical copies
+count once, signatures that name only other issuers are dropped unverified
+(revocations excepted, since issuer subpackets are not authenticated), and at
+most 512 verifications hashing at most 16 MiB in total are made. A quarter of
+both is reserved for revocations and the rest for other signatures, so neither
+kind can crowd out the other. Signatures are verified in this order:
+primary-key revocations naming the primary key or no issuer, other such
+revocations, signatures naming the primary key, issuerless signatures,
+revocations naming only other issuers; what does not fit is dropped. A genuine
+revocation can therefore be crowded out only by more than 128 distinct
+packets claiming to be the owner's revocations, in an update or in a copy
+being imported; whoever serves such a copy could as well omit it (accepted
+residual risk). The key is then valid at import and stays so in every merge;
+it never turns valid again after being shown revoked. The worst case measured is
+about 1 s per input for a P-521 primary key, under 0.1 s for P-256.
+
+Each input, once filtered, and the union are limited to 128 components (user
+IDs, attributes and subkeys), 256 signatures plus 16 primary-key revocations,
+the same verification budget, and 1 MiB of armored output, so every result
+can be merged again without losing anything. When these limits reject a merge
+whose update carries new, valid primary-key revocations, the result is the
+stored copy with the newest of them that fit (only the newest one if the
+stored copy is itself over the limits); the rest of the update is not
+applied. Capabilities advertise `merge_certificates`.
 Only public certificates are merged: applying the resulting certificate to
 secret-key storage and the app's transactional save remains a client task.
 

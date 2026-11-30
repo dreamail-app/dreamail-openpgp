@@ -1527,7 +1527,7 @@ fn verification_attempts_per_signature_are_capped() {
 }
 
 #[test]
-fn certificate_merge_renews_v4_expiry_and_preserves_third_party_certifications() {
+fn certificate_merge_renews_v4_expiry_and_drops_third_party_certifications() {
     let alice = make(Spec { more_uids: &["Other <other@example.org>"], ..Default::default() });
     let bob = generate("Bob <bob@example.org>", None);
     let mut old = alice.to_public_key();
@@ -1550,7 +1550,13 @@ fn certificate_merge_renews_v4_expiry_and_preserves_third_party_certifications()
     assert_eq!(merged.keys[0].user_ids.len(), 2);
     let (public, secret) = engine::read_keys(&merged.armored).unwrap();
     assert!(secret.is_empty());
-    assert_eq!(public[0].details.users.iter().map(|u| u.signatures.len()).sum::<usize>(), 4);
+    // Two self-signatures on the first user ID, one on the second; Bob's is gone.
+    let users = &public[0].details.users;
+    assert_eq!(users.iter().map(|u| u.signatures.len()).collect::<Vec<_>>().iter().sum::<usize>(), 3);
+    for user in users {
+        assert!(user.signatures.iter().all(|s| s
+            .verify_certification(&public[0].primary_key, Tag::UserId, &user.id).is_ok()));
+    }
     let signed = detached(&alice, "", b"payload");
     assert!(good_signer(&engine::verify_detached(b"payload", &signed, &merged.armored, later(2)).unwrap()));
 }
