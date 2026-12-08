@@ -20,7 +20,7 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "DreaMailRPGP",
-            url: "https://github.com/bateman/dreamail-openpgp/releases/download/v\(version)/DreaMailRPGP.xcframework.zip",
+            url: "https://github.com/dreamail-app/dreamail-openpgp/releases/download/v\(version)/DreaMailRPGP.xcframework.zip",
             checksum: checksum),
     ]
 )
