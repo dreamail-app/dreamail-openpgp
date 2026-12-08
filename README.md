@@ -300,8 +300,8 @@ requiring a review on `main`.
    `THIRD_PARTY_LICENSES.md`. Releases are immutable (repository setting):
    once published, assets cannot be replaced. Check a zip by hand with
    `gh attestation verify DreaMailRPGP.xcframework.zip --repo
-   bateman/dreamail-openpgp --cert-identity
-   https://github.com/bateman/dreamail-openpgp/.github/workflows/release.yml@refs/heads/main
+   dreamail-app/dreamail-openpgp --cert-identity
+   https://github.com/dreamail-app/dreamail-openpgp/.github/workflows/release.yml@refs/heads/main
    --source-ref refs/heads/main --deny-self-hosted-runners`: the signer must
    be this file on `main`, since a run on another branch would use that
    branch's copy of it. Releases up to v0.2.0 have no attestation.
@@ -316,7 +316,7 @@ requiring a review on `main`.
    ```yaml
    packages:
      DreaMailRPGP:
-       url: https://github.com/bateman/dreamail-openpgp
+       url: https://github.com/dreamail-app/dreamail-openpgp
        revision: <40-hex commit from step 2>
    ```
    SwiftPM refuses a downloaded zip whose SHA-256 differs from `checksum`.
