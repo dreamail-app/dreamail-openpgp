@@ -217,16 +217,18 @@ jobs:
 
   # Opens the pull request that points Package.swift at the new release,
   # after checking the published zip against the checksum, and merges it
-  # once CI passes on the branch (scripts/merge_when_green.sh).
+  # once CI passes on the branch (scripts/merge_when_green.sh). The branch
+  # is pushed and the pull request opened with the release bot's GitHub App
+  # token, so that the pull_request event starts CI (README, "Release bot").
   package:
     name: Pull request for Package.swift
     needs: release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
-      contents: write       # push release/package-v<version>, merge
-      pull-requests: write  # open and merge the pull request
-      actions: write        # dispatch CI on the branch
+      contents: write       # merge
+      pull-requests: write  # merge the pull request
+      actions: read         # wait for CI on the branch
       attestations: read    # verify the zip's provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -246,9 +248,21 @@ jobs:
             --cert-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
             --source-ref refs/heads/main --deny-self-hosted-runners
 
+      # Contents and pull requests, this repository only; revoked when the
+      # job ends.
+      - name: Release bot token
+        id: bot
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Update Package.swift, open the pull request, merge when green
         env:
           GH_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.bot.outputs.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}
           CHECKSUM: ${{ needs.release.outputs.checksum }}
@@ -267,8 +281,9 @@ jobs:
           sha=$(git rev-parse HEAD)
           gh auth setup-git
           # The branch is the bot's own: a re-run replaces it and reuses its
-          # pull request, if one is open.
-          git push -q --force origin "HEAD:refs/heads/$branch"
+          # pull request, if one is open. Pushed with the bot's token, so the
+          # push starts CI on that pull request.
+          GH_TOKEN=$BOT_TOKEN git push -q --force origin "HEAD:refs/heads/$branch"
           # This repository's own pull request only: a fork's with the same
           # branch name is ignored.
           pr=$(gh pr list --head "$branch" --state open --json number,isCrossRepository \
@@ -276,7 +291,7 @@ jobs:
           if [ -n "$pr" ]; then
             echo "Reusing pull request #$pr for $branch."
           else
-            pr=$(gh pr create --base "$BASE" --head "$branch" \
+            pr=$(GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" \
             --title "Point Package.swift at release v$VERSION" \
             --body "Sets \`version\` and \`checksum\` in Package.swift to release [v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION). The published zip was downloaded and checked against the checksum.
 

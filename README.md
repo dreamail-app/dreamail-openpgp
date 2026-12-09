@@ -275,12 +275,35 @@ mandatory and the SEIPD v2 underflow still there; the `rust/deny.toml`
 ignores and the known limits; licence files of new crates. The upgrade does
 not reach the app until DreaMail moves its `revision` (below).
 
-Pull requests opened with `GITHUB_TOKEN` do not trigger CI, and a merge
-made with it triggers no workflow: `scripts/merge_when_green.sh` dispatches
-CI on the branch, waits for it and merges only if it passed, and the
-workflows dispatch what follows. It needs "Allow GitHub Actions to create
-and approve pull requests" (Settings, Actions, General), and no branch rule
-requiring a review on `main`.
+The branch is pushed and the pull request opened with the release bot's
+token (below), so CI runs on it as on any pull request;
+`scripts/merge_when_green.sh` waits for that run and merges only if it
+passed, at the commit it tested. The merge is made with `GITHUB_TOKEN`,
+which triggers no workflow, so Upgrade rPGP dispatches the release. It
+needs no branch rule requiring a review on `main`.
+
+### Release bot
+
+A pull request opened, or a branch pushed, with `GITHUB_TOKEN` starts a CI
+run that waits for a maintainer's approval and, left alone, ends as a
+failure with no jobs when the pull request is merged. So the Release and
+Upgrade rPGP workflows push and open pull requests as a GitHub App of the
+`dreamail-app` organisation, with a token minted in the job
+(`actions/create-github-app-token`), limited to this repository, contents
+and pull requests, and revoked when the job ends. It is minted only in jobs
+that run no crate code. Setup, once:
+
+1. Organisation settings, Developer settings, GitHub Apps, New: no
+   webhook; repository permissions **Contents: read and write** and **Pull
+   requests: read and write** (Metadata: read comes with them), nothing
+   else; only on this account.
+2. Generate a private key; install the App on `dreamail-openpgp` only.
+3. In this repository (Settings, Secrets and variables, Actions): variable
+   `RELEASE_BOT_CLIENT_ID` (the App's Client ID) and secret
+   `RELEASE_BOT_PRIVATE_KEY` (the whole `.pem`). Then delete the `.pem`.
+
+"Allow GitHub Actions to create and approve pull requests" (Settings,
+Actions, General) is then not needed and stays off.
 
 ## Releasing
 

@@ -17,15 +17,13 @@ config = json.loads((root / "config.json").read_text())
 args = sys.argv[1:]
 with (root / "calls.jsonl").open("a") as f:
     f.write(json.dumps(args) + "\n")
-if args[:2] == ["workflow", "run"]:
-    (root / "dispatched").touch()
-elif args[:2] == ["run", "list"]:
-    query = args[args.index("--jq") + 1] if "--jq" in args else ""
+if args[:2] == ["run", "list"]:
+    assert args[args.index("--event") + 1] == "pull_request", args
+    query = args[args.index("--jq") + 1]
     match = re.search(r'\.headSha == "([a-f0-9]+)"', query)
-    runs = config["after" if (root / "dispatched").exists() else "before"]
-    for run in runs:
-        if match is None or run["headSha"] == match[1]:
-            print(run["databaseId"])
+    ids = [run["databaseId"] for run in config["runs"] if run["headSha"] == match[1]]
+    if ids:
+        print(max(ids))
 elif args[:2] == ["run", "watch"]:
     sys.exit(0 if config["conclusion"] == "success" else 1)
 elif args[:2] == ["pr", "ready"]:
@@ -41,23 +39,23 @@ else:
 
 
 class MergeWhenGreenTests(unittest.TestCase):
-    def test_only_a_new_successful_run_on_the_unchanged_head_can_merge(self):
+    def test_only_a_successful_run_on_the_unchanged_head_can_merge(self):
         old = {"databaseId": 100, "headSha": SHA}
         new = {"databaseId": 101, "headSha": SHA}
         cases = [
-            ("new_success", [old, new], "success", SHA, True),
-            ("old_success_only", [old], "success", SHA, False),
-            ("other_commit", [old, {**new, "headSha": "b" * 40}], "success", SHA, False),
-            ("failure", [old, new], "failure", SHA, False),
-            ("cancelled", [old, new], "cancelled", SHA, False),
-            ("no_run", [], "success", SHA, False),
-            ("head_changed", [old, new], "success", "b" * 40, False),
+            ("success", [new], "success", SHA, True, "101"),
+            ("newest_of_two", [old, new], "success", SHA, True, "101"),
+            ("other_commit", [{**new, "headSha": "b" * 40}], "success", SHA, False, None),
+            ("failure", [new], "failure", SHA, False, "101"),
+            ("cancelled", [new], "cancelled", SHA, False, "101"),
+            ("no_run", [], "success", SHA, False, None),
+            ("head_changed", [new], "success", "b" * 40, False, "101"),
         ]
-        for name, after, conclusion, head, succeeds in cases:
+        for name, runs, conclusion, head, succeeds, watched in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "config.json").write_text(json.dumps({
-                    "before": [old], "after": after, "conclusion": conclusion, "head": head,
+                    "runs": runs, "conclusion": conclusion, "head": head,
                 }))
                 for command, text in [("gh", f"#!{sys.executable}\n" + FAKE_GH), ("sleep", "#!/bin/sh\nexit 0\n")]:
                     path = root / command
@@ -71,15 +69,16 @@ class MergeWhenGreenTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, succeeds, result.stderr)
                 self.assertEqual((root / "merged").exists(), succeeds)
                 calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                self.assertNotIn(["workflow", "run"], [call[:2] for call in calls])
                 watches = [call for call in calls if call[:2] == ["run", "watch"]]
-                if watches:
-                    self.assertEqual(watches, [["run", "watch", "101", "--exit-status", "--interval", "30"]])
+                expected = [] if watched is None else [["run", "watch", watched, "--exit-status", "--interval", "30"]]
+                self.assertEqual(watches, expected)
                 merges = [call for call in calls if call[:2] == ["pr", "merge"]]
                 if succeeds or name == "head_changed":
                     self.assertEqual(merges, [["pr", "merge", "123", "--squash", "--delete-branch", "--match-head-commit", SHA]])
                 else:
                     self.assertEqual(merges, [])
-                if conclusion != "success":
+                if watched is not None and conclusion != "success":
                     self.assertIn(["pr", "ready", "123", "--undo"], calls)
 
 
