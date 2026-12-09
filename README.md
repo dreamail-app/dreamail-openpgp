@@ -291,16 +291,21 @@ Upgrade rPGP workflows push and open pull requests as a GitHub App of the
 `dreamail-app` organisation, with a token minted in the job
 (`actions/create-github-app-token`), limited to this repository, contents
 and pull requests, and revoked when the job ends. It is minted only in jobs
-that run no crate code. Setup, once:
+that run no crate code. Release checks the bot (a read-only token) before
+it builds or publishes anything. Setup, once:
 
 1. Organisation settings, Developer settings, GitHub Apps, New: no
    webhook; repository permissions **Contents: read and write** and **Pull
    requests: read and write** (Metadata: read comes with them), nothing
    else; only on this account.
 2. Generate a private key; install the App on `dreamail-openpgp` only.
-3. In this repository (Settings, Secrets and variables, Actions): variable
-   `RELEASE_BOT_CLIENT_ID` (the App's Client ID) and secret
+3. In this repository, Settings, Environments, New environment
+   `release-bot`: deployment branches **Selected branches**, `main` only,
+   and no required reviewers (the workflows run unattended). In it,
+   variable `RELEASE_BOT_CLIENT_ID` (the App's Client ID) and secret
    `RELEASE_BOT_PRIVATE_KEY` (the whole `.pem`). Then delete the `.pem`.
+   A workflow on any other branch does not get the key. Generate a new key
+   (and delete the old one) when someone with write access leaves.
 
 "Allow GitHub Actions to create and approve pull requests" (Settings,
 Actions, General) is then not needed and stays off.

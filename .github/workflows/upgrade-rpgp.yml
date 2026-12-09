@@ -144,10 +144,12 @@ jobs:
     needs: [check, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    # The bot's key is a secret of this environment, which only main can use.
+    environment: release-bot
     permissions:
       contents: write       # merge
       pull-requests: write  # merge the pull request
-      actions: write        # wait for CI, dispatch the release
+      actions: write        # dispatch the release (and read CI runs)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -238,11 +240,13 @@ jobs:
           if [ "$SETTLED" != "true" ] || [ "$PASSED" != "true" ]; then
             GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" --draft \
               --title "Upgrade rPGP to $VERSION" --body-file "$report"
+            unset BOT_TOKEN
             echo "Draft pull request, left for a person: $outcome." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           pr=$(GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" \
             --title "Upgrade rPGP to $VERSION" --body-file "$report")
+          unset BOT_TOKEN
           scripts/merge_when_green.sh "$branch" "$sha" "$pr"
           gh workflow run release.yml --ref "$BASE"
           echo "Merged and released: see the Release workflow." >> "$GITHUB_STEP_SUMMARY"

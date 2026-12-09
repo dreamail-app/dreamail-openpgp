@@ -9,7 +9,8 @@
 #
 # The workflows push BRANCH and open PR with the release bot's GitHub App
 # token, so the pull_request event starts CI like any other pull request.
-# SHA is a commit made by the calling job, so a run on it is that event's.
+# SHA is a commit made by the calling job; a fork can push it to a branch
+# with the same name, so only this repository's runs count.
 # Needs gh with GH_TOKEN (contents: write, pull-requests: write) and GH_REPO.
 #
 # Usage: scripts/merge_when_green.sh BRANCH SHA PR
@@ -20,12 +21,12 @@ branch=${1:?$usage}
 sha=${2:?$usage}
 pr=${3:?$usage}
 
-# The newest pull_request run on SHA: a newer one cancels an older one
-# (concurrency group in ci.yml).
+# The newest pull_request run on SHA from this repository: a newer one
+# cancels an older one (concurrency group in ci.yml).
 run=""
 for _ in $(seq 1 60); do
-  run=$(gh run list --workflow ci.yml --event pull_request --branch "$branch" --limit 50 \
-    --json databaseId,headSha --jq "[.[] | select(.headSha == \"$sha\") | .databaseId] | max // empty")
+  run=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$sha&per_page=100" \
+    --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$GH_REPO\" and .head_branch == \"$branch\") | .id] | max // empty")
   if [ -n "$run" ]; then
     break
   fi
