@@ -25,10 +25,10 @@ name: Upgrade rPGP
 # left for a person, who runs Release by hand after merging it (README,
 # "Upgrading rPGP").
 #
-# Pull requests opened with GITHUB_TOKEN do not trigger the CI workflow, and
-# a merge made with it triggers no workflow: scripts/merge_when_green.sh
-# dispatches CI, and publish dispatches the release. Needs "Allow GitHub
-# Actions to create and approve pull requests" (Settings, Actions, General).
+# The branch is pushed and the pull request opened with the release bot's
+# GitHub App token, so the pull_request event starts CI on it (README,
+# "Release bot"). A merge made with GITHUB_TOKEN triggers no workflow:
+# publish dispatches the release.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -144,10 +144,12 @@ jobs:
     needs: [check, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    # The bot's key is a secret of this environment, which only main can use.
+    environment: release-bot
     permissions:
-      contents: write       # push deps/rpgp-<version>, merge
-      pull-requests: write  # open and merge the pull request
-      actions: write        # dispatch CI and the release
+      contents: write       # merge
+      pull-requests: write  # merge the pull request
+      actions: write        # dispatch the release (and read CI runs)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,9 +180,22 @@ jobs:
           fi
           echo "settled=$([ "$status" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
+      # Minted after the update step, which runs no crate code either.
+      # Contents and pull requests, this repository only; revoked when the
+      # job ends.
+      - name: Release bot token
+        id: bot
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Push the branch and open the pull request, merge when green
         env:
           GH_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.bot.outputs.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.version }}
           PASSED: ${{ needs.test.outputs.passed }}
@@ -203,7 +218,7 @@ jobs:
             -m "Made by the Upgrade rPGP workflow (scripts/upgrade_rpgp.py)."
           sha=$(git rev-parse HEAD)
           gh auth setup-git
-          git push -q origin "HEAD:refs/heads/$branch"
+          GH_TOKEN=$BOT_TOKEN git push -q origin "HEAD:refs/heads/$branch"
           # No local branch for gh pr merge --delete-branch to trip over.
           git switch -q --detach
           git branch -q -D "$branch"
@@ -220,17 +235,18 @@ jobs:
           {
             echo
             echo "---"
-            echo "Tests, clippy, licences and advisories ran in the read-only test job; $outcome: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Opened by the Upgrade rPGP workflow; CI is dispatched on this branch."
+            echo "Tests, clippy, licences and advisories ran in the read-only test job; $outcome: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Opened by the Upgrade rPGP workflow."
           } >> "$report"
           if [ "$SETTLED" != "true" ] || [ "$PASSED" != "true" ]; then
-            gh pr create --base "$BASE" --head "$branch" --draft \
+            GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" --draft \
               --title "Upgrade rPGP to $VERSION" --body-file "$report"
-            gh workflow run ci.yml --ref "$branch"
+            unset BOT_TOKEN
             echo "Draft pull request, left for a person: $outcome." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          pr=$(gh pr create --base "$BASE" --head "$branch" \
+          pr=$(GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" \
             --title "Upgrade rPGP to $VERSION" --body-file "$report")
+          unset BOT_TOKEN
           scripts/merge_when_green.sh "$branch" "$sha" "$pr"
           gh workflow run release.yml --ref "$BASE"
           echo "Merged and released: see the Release workflow." >> "$GITHUB_STEP_SUMMARY"
