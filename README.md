@@ -7,6 +7,9 @@ for macOS (arm64 and x86_64) that SwiftPM fetches as a `binaryTarget`.
 - Verify signatures (PGP/MIME detached and
 cleartext), decrypt, read and import keys.
 - Generate protected v6 keys, sign, and encrypt outgoing messages (outbound policy v1).
+  Signing also accepts imported v4 EdDSALegacy keys (GnuPG's Ed25519) once
+  re-protected, and the primary key when no subkey may sign; encryption is
+  unchanged.
 - [Outbound API, defaults and Swift integration](docs/OUTBOUND.md).
 - The Swift side (`RPGPEngine`, conforming to DreaMail's
 `OpenPGPEngine`) and the `DREAMAIL_PGP` build switch live in DreaMail.
