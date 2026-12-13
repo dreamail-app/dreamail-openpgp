@@ -223,25 +223,9 @@ fn reprotection_upgrades_bounded_argon_with_an_empty_old_passphrase() {
 }
 
 #[test]
-fn reprotection_preserves_legacy_v4_and_revocation_without_relaxing_policy() {
-    use pgp::{
-        composed::{KeyType, SecretKeyParamsBuilder},
-        ser::Serialize,
-    };
-    let mut legacy = SecretKeyParamsBuilder::default()
-        .key_type(KeyType::Ed25519Legacy)
-        .can_certify(true)
-        .can_sign(true)
-        .primary_user_id("Legacy <legacy@example.org>".into())
-        .passphrase(Some(String::from_utf8(PW.to_vec()).unwrap()))
-        .build()
-        .unwrap()
-        .generate(rand::thread_rng())
-        .unwrap();
-    legacy
-        .primary_key
-        .remove_password(&Password::from(PW))
-        .unwrap();
+fn reprotection_preserves_legacy_v4_and_revocation_and_keeps_the_protection_rule() {
+    use pgp::ser::Serialize;
+    let mut legacy = gnupg_shaped(false);
     legacy
         .primary_key
         .set_password_with_s2k(
@@ -258,6 +242,15 @@ fn reprotection_preserves_legacy_v4_and_revocation_without_relaxing_policy() {
         )
         .unwrap();
     let input = legacy.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let public = legacy
+        .to_public_key()
+        .to_armored_bytes(ArmorOptions::default())
+        .unwrap();
+    let sign = |secret: &[u8]| {
+        sign_detached(b"legacy", &public, secret, PW, &SigningOptions::default(), now())
+    };
+    // The CAST5-protected input does not sign: protection is still checked.
+    assert_eq!(sign(&input).err(), Some(EngineError::PolicyViolation));
     let result = reprotect_secret(&input, PW, PW, now()).unwrap();
     let key = private(&result.armored);
     assert_eq!(
@@ -269,22 +262,14 @@ fn reprotection_preserves_legacy_v4_and_revocation_without_relaxing_policy() {
         result.keys[0].fingerprint,
         hex_fingerprint(&legacy.primary_key)
     );
-    let public = legacy
-        .to_public_key()
-        .to_armored_bytes(ArmorOptions::default())
-        .unwrap();
-    assert_eq!(
-        sign_detached(
-            b"legacy",
-            &public,
-            &result.armored,
-            PW,
-            &SigningOptions::default(),
-            now()
-        )
-        .err(),
-        Some(EngineError::PolicyViolation)
-    );
+    assert_eq!(result.keys[0].signing_usability, SigningUsability::Usable);
+    let signature = sign(&result.armored).unwrap();
+    assert!(matches!(
+        engine::verify_detached(b"legacy", &signature, &public, now())
+            .unwrap()
+            .as_slice(),
+        [SignatureResult::Good { .. }]
+    ));
 
     let mut revoked = private(&alice().secret_key);
     revoked.details = SignedPublicKey::from_armor_single(alice().revocation.as_slice())
@@ -297,6 +282,338 @@ fn reprotection_preserves_legacy_v4_and_revocation_without_relaxing_policy() {
     assert_eq!(
         private(&result.armored).to_public_key().to_bytes().unwrap(),
         revoked.to_public_key().to_bytes().unwrap()
+    );
+}
+
+/// A v4 key shaped as GnuPG makes it, by rPGP: an EdDSALegacy (alg 22)
+/// [SC] primary and a Cv25519 encryption subkey, optionally followed by an
+/// alg-22 signing subkey. Unprotected, as GnuPG exports a key without a
+/// passphrase.
+fn gnupg_shaped(signing_subkey: bool) -> SignedSecretKey {
+    gnupg_shaped_with(true, signing_subkey)
+}
+fn gnupg_shaped_with(primary_signs: bool, signing_subkey: bool) -> SignedSecretKey {
+    use pgp::{
+        composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
+        crypto::ecc_curve::ECCCurve,
+    };
+    let mut subkeys = vec![SubkeyParamsBuilder::default()
+        .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        .can_encrypt(EncryptionCaps::All)
+        .build()
+        .unwrap()];
+    if signing_subkey {
+        subkeys.push(
+            SubkeyParamsBuilder::default()
+                .key_type(KeyType::Ed25519Legacy)
+                .can_sign(true)
+                .build()
+                .unwrap(),
+        );
+    }
+    SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(primary_signs)
+        .primary_user_id("GnuPG <gnupg@example.org>".into())
+        .subkeys(subkeys)
+        .build()
+        .unwrap()
+        .generate(rand::thread_rng())
+        .unwrap()
+}
+fn issuer(signature: &[u8]) -> String {
+    let sig = DetachedSignature::from_armor_single(signature).unwrap().0;
+    let issuers = sig.signature.issuer_fingerprint();
+    assert_eq!(issuers.len(), 1);
+    issuers[0]
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+fn select_key(fingerprint: &str) -> SigningOptions {
+    SigningOptions {
+        signing_key_fingerprint: Some(fingerprint.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gnupg_shaped_v4_keys_sign_after_reprotection() {
+    for signing_subkey in [false, true] {
+        let key = gnupg_shaped(signing_subkey);
+        let primary = hex_fingerprint(&key.primary_key);
+        let cert = key.to_public_key();
+        let public = cert.to_armored_bytes(ArmorOptions::default()).unwrap();
+        let input = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+        let case = format!("signing subkey: {signing_subkey}");
+
+        let imported = engine::import_secret(&input, now()).unwrap().keys;
+        let summary = &imported[0];
+        assert_eq!((summary.version, summary.algorithm.as_str()), (4, "EdDSALegacy"), "{case}");
+        assert_eq!(summary.validity, Validity::Valid, "{case}");
+        assert!(summary.can_sign_outbound, "{case}");
+        assert_eq!(summary.signing_usability, SigningUsability::NeedsReprotection, "{case}");
+        assert!(!summary.subkeys[0].can_encrypt_outbound, "{case}");
+        assert!(!summary.subkeys[0].can_sign_outbound, "{case}");
+        assert_eq!(summary.subkeys[0].signing_usability, SigningUsability::NotEligible, "{case}");
+        if signing_subkey {
+            assert!(summary.subkeys[1].can_sign_outbound, "{case}");
+            assert_eq!(summary.subkeys[1].signing_usability, SigningUsability::NeedsReprotection);
+        }
+        let public_only = &engine::import_public(&public, now()).unwrap().keys[0];
+        assert!(public_only.can_sign_outbound, "{case}");
+        assert_eq!(public_only.signing_usability, SigningUsability::NoSecretKey, "{case}");
+
+        // Refused before re-protection: unprotected keys never sign.
+        for options in [SigningOptions::default(), select_key(&primary)] {
+            assert_eq!(
+                sign_detached(b"data", &public, &input, PW, &options, now()),
+                Err(EngineError::PolicyViolation),
+                "{case}"
+            );
+        }
+        let result = reprotect_secret(&input, b"", PW, now()).unwrap();
+        assert_eq!(result.keys[0].signing_usability, SigningUsability::Usable, "{case}");
+        assert_eq!(result.keys[0].subkeys.len(), cert.public_subkeys.len());
+
+        let data = b"Content-Type: text/plain\r\n\r\nfrom a GnuPG-shaped key\r\n";
+        // A valid signing subkey is preferred; otherwise the primary signs.
+        let expected = if signing_subkey {
+            hex_fingerprint(&cert.public_subkeys[1].key)
+        } else {
+            primary.clone()
+        };
+        let lowercase = primary.to_ascii_lowercase();
+        for (options, issued_by) in [
+            (SigningOptions::default(), &expected),
+            (select_key(&primary), &primary),
+            (select_key(&lowercase), &primary),
+        ] {
+            let signature = sign_detached(data, &public, &result.armored, PW, &options, now()).unwrap();
+            assert_eq!(&issuer(&signature), issued_by, "{case}");
+            assert!(matches!(
+                engine::verify_detached(data, &signature, &public, now()).unwrap().as_slice(),
+                [SignatureResult::Good { .. }]
+            ), "{case}");
+            let sig = DetachedSignature::from_armor_single(signature.as_slice()).unwrap().0;
+            assert_eq!(sig.signature.hash_alg(), Some(HashAlgorithm::Sha256));
+            if issued_by == &primary {
+                sig.verify(&cert.primary_key, data).unwrap();
+            } else {
+                sig.verify(&cert.public_subkeys[1].key, data).unwrap();
+            }
+        }
+
+        // Encryption is unchanged: no SEIPD v2, no X25519/P-256 subkey.
+        let to_self = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![primary.clone()],
+            sender_fingerprint: primary.clone(),
+            encryption_keys: Default::default(),
+        };
+        let to_bob = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![bob().key.fingerprint.clone()],
+            sender_fingerprint: primary.clone(),
+            encryption_keys: Default::default(),
+        };
+        let certs = [public.as_slice(), bob().public_key.as_slice()].concat();
+        for options in [&to_self, &to_bob] {
+            let refused = encrypt(b"data", &certs, options, now()).err();
+            assert!(
+                matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
+                "{case}: {refused:?}"
+            );
+            let refused = sign_encrypt(b"data", &certs, options, &result.armored, PW,
+                &SigningOptions::default(), now()).err();
+            assert!(
+                matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
+                "{case}: {refused:?}"
+            );
+        }
+        let bob_to_gnupg = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![primary.clone()],
+            sender_fingerprint: bob().key.fingerprint.clone(),
+            encryption_keys: Default::default(),
+        };
+        let refused = encrypt(b"data", &certs, &bob_to_gnupg, now()).err();
+        assert!(
+            matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
+            "{case}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_v4_primary_key_signs_only_with_the_sign_flag() {
+    for primary_signs in [false, true] {
+        let key = gnupg_shaped_with(primary_signs, false);
+        let primary = hex_fingerprint(&key.primary_key);
+        let public = key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap();
+        let input = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+        let result = reprotect_secret(&input, b"", PW, now()).unwrap();
+        assert_eq!(result.keys[0].validity, Validity::Valid);
+        assert_eq!(result.keys[0].can_sign_outbound, primary_signs);
+        assert_eq!(
+            result.keys[0].signing_usability,
+            if primary_signs { SigningUsability::Usable } else { SigningUsability::NotEligible }
+        );
+        for options in [SigningOptions::default(), select_key(&primary)] {
+            let signed = sign_detached(b"data", &public, &result.armored, PW, &options, now());
+            if primary_signs {
+                assert_eq!(issuer(&signed.unwrap()), primary);
+            } else {
+                assert_eq!(signed, Err(EngineError::NoSigningKey));
+            }
+        }
+    }
+    // A v6 certification-only primary (as generated) does not sign either.
+    let summary = &alice().key;
+    assert!(!summary.can_sign_outbound);
+    assert_eq!(summary.signing_usability, SigningUsability::NotEligible);
+}
+
+/// Outbound follows incoming verification: a newer direct-key signature
+/// that drops the sign flag stops the primary, even though its user-ID
+/// self-signature still grants signing.
+#[test]
+fn a_v4_primary_key_follows_its_newest_direct_key_signature() {
+    use pgp::packet::{KeyFlags, SignatureConfig, Subpacket};
+    let mut key = gnupg_shaped(false);
+    let mut flags = KeyFlags::default();
+    flags.set_certify(true);
+    let mut config = SignatureConfig::v4(SignatureType::Key, key.primary_key.algorithm(), HashAlgorithm::Sha256);
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::IssuerFingerprint(key.primary_key.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::SignatureCreationTime(
+            pgp::types::Timestamp::from_secs(1_799_999_000),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let direct = config
+        .sign_key(&key.primary_key, &Password::empty(), key.primary_key.public_key())
+        .unwrap();
+    key.details.direct_signatures.push(direct);
+    let public = key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap();
+    let input = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let result = reprotect_secret(&input, b"", PW, now()).unwrap();
+    assert_eq!(result.keys[0].validity, Validity::Valid);
+    assert!(!result.keys[0].can_sign_outbound);
+    assert_eq!(result.keys[0].signing_usability, SigningUsability::NotEligible);
+    assert_eq!(
+        sign_detached(b"data", &public, &result.armored, PW, &SigningOptions::default(), now()),
+        Err(EngineError::NoSigningKey)
+    );
+}
+
+/// An EdDSALegacy primary no longer refuses its certificate as such: a v4
+/// certificate that advertises SEIPD v2 and AES-GCM and has a native X25519
+/// subkey is a recipient. Encryption policy itself is unchanged.
+#[test]
+fn a_legacy_primary_with_a_native_x25519_subkey_is_an_encryption_recipient() {
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    let key = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Mixed <mixed@example.org>".into())
+        .feature_seipd_v2(true)
+        .preferred_symmetric_algorithms([SymmetricKeyAlgorithm::AES256].into_iter().collect())
+        .preferred_aead_algorithms(
+            [(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Gcm)].into_iter().collect(),
+        )
+        .subkeys(vec![SubkeyParamsBuilder::default()
+            .key_type(KeyType::X25519)
+            .can_encrypt(EncryptionCaps::All)
+            .build()
+            .unwrap()])
+        .build()
+        .unwrap()
+        .generate(rand::thread_rng())
+        .unwrap();
+    let primary = hex_fingerprint(&key.primary_key);
+    let certs = [
+        key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap(),
+        bob().public_key.clone(),
+    ]
+    .concat();
+    let options = EncryptionOptions {
+        schema_version: 1,
+        recipient_fingerprints: vec![primary.clone()],
+        sender_fingerprint: bob().key.fingerprint.clone(),
+        encryption_keys: Default::default(),
+    };
+    let (plan, _) = encrypt(b"data", &certs, &options, now()).unwrap();
+    assert_eq!(plan.seipd_version, 2);
+    let selected = plan.recipients.iter().find(|r| r.fingerprint == primary).unwrap();
+    assert_eq!(selected.encryption_key_fingerprint, hex_fingerprint(&key.secret_subkeys[0].key));
+}
+
+#[test]
+fn a_revoked_signing_subkey_falls_back_to_the_primary_only_by_default() {
+    use pgp::packet::{SignatureConfig, Subpacket};
+    let key = gnupg_shaped(true);
+    let primary = hex_fingerprint(&key.primary_key);
+    let subkey = hex_fingerprint(&key.secret_subkeys[1].key);
+    let input = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let secret = reprotect_secret(&input, b"", PW, now()).unwrap().armored;
+    let revoked = |cert: &mut SignedPublicKey| {
+        let mut config = SignatureConfig::v4(
+            SignatureType::SubkeyRevocation,
+            key.primary_key.algorithm(),
+            HashAlgorithm::Sha256,
+        );
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::IssuerFingerprint(key.primary_key.fingerprint())).unwrap(),
+            Subpacket::regular(SubpacketData::SignatureCreationTime(
+                pgp::types::Timestamp::from_secs(1_799_999_000),
+            ))
+            .unwrap(),
+        ];
+        let revocation = config
+            .sign_subkey_binding(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                key.secret_subkeys[1].key.public_key(),
+            )
+            .unwrap();
+        cert.public_subkeys[1].signatures.push(revocation);
+    };
+    let mut stored = key.to_public_key();
+    revoked(&mut stored);
+    let stored = stored.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let summary = &engine::inspect_keys(&stored, now()).unwrap()[0];
+    assert!(!summary.subkeys[1].can_sign_outbound);
+    assert!(summary.can_sign_outbound);
+
+    // By default the primary signs instead of the revoked subkey.
+    let signature = sign_detached(b"data", &stored, &secret, PW, &SigningOptions::default(), now()).unwrap();
+    assert_eq!(issuer(&signature), primary);
+    assert!(matches!(
+        engine::verify_detached(b"data", &signature, &stored, now()).unwrap().as_slice(),
+        [SignatureResult::Good { .. }]
+    ));
+    // The revoked subkey, chosen explicitly, never falls back.
+    assert_eq!(
+        sign_detached(b"data", &stored, &secret, PW, &select_key(&subkey), now()),
+        Err(EngineError::KeyRevoked)
+    );
+    // A revocation kept only in the secret key's own copy stops the subkey
+    // the stored certificate selects; it is not silently replaced.
+    let mut own = private(&secret);
+    let mut own_public = own.to_public_key();
+    revoked(&mut own_public);
+    own.secret_subkeys[1].signatures = own_public.public_subkeys[1].signatures.clone();
+    let own = own.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let public = key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap();
+    assert_eq!(
+        sign_detached(b"data", &public, &own, PW, &SigningOptions::default(), now()),
+        Err(EngineError::KeyRevoked)
     );
 }
 

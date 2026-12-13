@@ -11,7 +11,11 @@ use pgp::crypto::{
     sym::SymmetricKeyAlgorithm,
 };
 use pgp::packet::{SignatureConfig, Subpacket, SubpacketData};
-use pgp::types::{KeyVersion, PublicParams, S2kParams, SecretParams, StringToKey, Timestamp};
+use pgp::packet::{SecretKey, SecretSubkey};
+use pgp::types::{
+    EddsaLegacyPublicParams, KeyVersion, PublicParams, S2kParams, SecretParams, SigningKey,
+    StringToKey, Timestamp,
+};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 
@@ -108,6 +112,7 @@ pub fn capabilities() -> serde_json::Value {
         "default_expiry_secs": DEFAULT_EXPIRY_SECS, "max_recipients": MAX_SESSION_KEYS,
         "max_key_input": MAX_KEY_INPUT, "max_payload": MAX_ENCRYPT_PAYLOAD,
         "max_signed_payload": MAX_INPUT, "max_reprotect_components": MAX_REPROTECT_COMPONENTS,
+        "v4_legacy_signing": true,
         "client_defaults": {"sign":false, "encrypt":false, "sign_when_encrypting":true,
             "encrypt_to_self":true, "attach_public_key":false, "publish_public_key":false,
             "format":"pgp_mime", "passphrase_cache_secs":300},
@@ -166,7 +171,7 @@ fn strong_hash(sig: &Signature) -> bool {
 fn signature_current(sig: &Signature, now: SystemTime) -> bool {
     in_force(sig, now, 0)
 }
-fn subpackets(key: &impl KeyDetails, now: Timestamp) -> Result<Vec<Subpacket>, EngineError> {
+fn subpackets(key: &(impl KeyDetails + ?Sized), now: Timestamp) -> Result<Vec<Subpacket>, EngineError> {
     [
         SubpacketData::IssuerFingerprint(key.fingerprint()),
         SubpacketData::SignatureCreationTime(now),
@@ -445,10 +450,15 @@ fn cert_metadata(cert: &SignedPublicKey, now: SystemTime) -> Result<&Signature, 
         .filter(|s| strong_hash(s) && signature_current(s, now))
         .ok_or(EngineError::PolicyViolation)
 }
+/// Native Ed25519 and P-256 ECDSA, and GnuPG's v4 Ed25519 (EdDSALegacy,
+/// RFC 9580 §9.1: that encoding is for v4 keys only).
 fn allowed_signing(key: &impl KeyDetails) -> bool {
     match key.public_params() {
         PublicParams::Ed25519(_) => true,
         PublicParams::ECDSA(p) => p.curve() == ECCCurve::P256,
+        PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed25519 { .. }) => {
+            key.version() == KeyVersion::V4
+        }
         _ => false,
     }
 }
@@ -711,16 +721,44 @@ pub fn reprotect_secret(
         armored,
     })
 }
-/// The signing subkey, unlocked for this call. Its standing is judged on the
+/// The primary key may sign data now: the certificate passes outbound
+/// policy, its current self-signature carries the sign flag, and the
+/// incoming rule (`Cert::primary_may_sign`) agrees.
+fn primary_signing(state: &Cert<'_>, now: SystemTime) -> Result<(), EngineError> {
+    if cert_metadata(state.cert, now)?.key_flags().sign() && state.primary_may_sign(now) {
+        Ok(())
+    } else {
+        Err(EngineError::NoSigningKey)
+    }
+}
+
+/// A signing key unlocked for one call: the primary key or a subkey.
+enum Unlocked {
+    Primary(SecretKey),
+    Subkey(SecretSubkey),
+}
+impl Unlocked {
+    fn key(&self) -> &dyn SigningKey {
+        match self {
+            Unlocked::Primary(k) => k,
+            Unlocked::Subkey(k) => k,
+        }
+    }
+}
+
+/// The signing key, unlocked for this call. Its standing is judged on the
 /// sender's certificate as the app currently stores it (in `certs`), not on
 /// the copy inside the secret key: a revocation imported later must stop it.
+/// A valid signing subkey is preferred; the primary key signs when it is
+/// selected by its fingerprint, or when nothing is selected and no subkey
+/// may sign. An explicitly selected subkey never falls back.
 fn signer(
     key: &SignedSecretKey,
     certs: &[u8],
     options: &SigningOptions,
     passphrase: &[u8],
     now: SystemTime,
-) -> Result<pgp::packet::SecretSubkey, EngineError> {
+) -> Result<Unlocked, EngineError> {
     check_schema(options.schema_version)?;
     clock(now)?;
     if certs.len() > MAX_KEY_INPUT {
@@ -742,12 +780,34 @@ fn signer(
     if cert_metadata(&own, now) == Err(EngineError::KeyRevoked) {
         return Err(EngineError::KeyRevoked);
     }
-    let index = select(
-        &public,
-        options.signing_key_fingerprint.as_deref(),
-        now,
-        true,
-    )?;
+    let selected = options
+        .signing_key_fingerprint
+        .as_deref()
+        .map(fingerprint)
+        .transpose()?;
+    let index = if selected.as_deref() == Some(primary.as_str()) {
+        None
+    } else {
+        match select(&public, selected.as_deref(), now, true) {
+            Ok(index) => Some(index),
+            Err(EngineError::NoSigningKey) if selected.is_none() => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let Some(index) = index else {
+        primary_signing(&Cert::new(&public), now)?;
+        let primary = &key.primary_key;
+        check_protection(primary.secret_params())?;
+        let pw = password(passphrase)?;
+        // rPGP's plain secret parameters zeroize on drop; keep this copy in this call only.
+        return primary
+            .unlock(&pw, |_, plain| {
+                SecretKey::new(primary.public_key().clone(), SecretParams::Plain(plain.clone()))
+            })
+            .map_err(|_| EngineError::BadPassphrase)?
+            .map(Unlocked::Primary)
+            .map_err(|_| EngineError::Internal);
+    };
     let fingerprint = fp(&public.public_subkeys[index].key);
     if own.public_subkeys.iter().any(|o| {
         fp(&o.key) == fingerprint && binding(&own, o, now, true) == Err(EngineError::KeyRevoked)
@@ -764,9 +824,10 @@ fn signer(
     let pw = password(passphrase)?;
     // rPGP's plain secret parameters zeroize on drop; keep this copy in this call only.
     sub.unlock(&pw, |_, plain| {
-        pgp::packet::SecretSubkey::new(sub.public_key().clone(), SecretParams::Plain(plain.clone()))
+        SecretSubkey::new(sub.public_key().clone(), SecretParams::Plain(plain.clone()))
     })
     .map_err(|_| EngineError::BadPassphrase)?
+    .map(Unlocked::Subkey)
     .map_err(|_| EngineError::Internal)
 }
 
@@ -781,15 +842,15 @@ pub fn sign_detached(
 ) -> Result<Vec<u8>, EngineError> {
     check_size(data)?;
     let key = secret_key(secret)?;
-    let sub = signer(&key, certs, options, passphrase, now)?;
+    let unlocked = signer(&key, certs, options, passphrase, now)?;
     let signature = DetachedSignature::sign_binary_data_with_subpackets(
         rng()?,
-        &sub,
+        &Box::new(unlocked.key()),
         &Password::empty(),
         HashAlgorithm::Sha256,
         data,
         SubpacketConfig::UserDefined {
-            hashed: subpackets(&sub, clock(now)?)?,
+            hashed: subpackets(unlocked.key(), clock(now)?)?,
             unhashed: vec![],
         },
     )
@@ -930,8 +991,8 @@ pub fn sign_encrypt(
     if fp(&key.primary_key) != fingerprint(&options.sender_fingerprint)? {
         return Err(EngineError::PolicyViolation);
     }
-    let sub = signer(&key, certs, signing, passphrase, now)?;
-    encrypt_inner(data, certs, options, Some(&sub), now)
+    let unlocked = signer(&key, certs, signing, passphrase, now)?;
+    encrypt_inner(data, certs, options, Some(unlocked.key()), now)
 }
 fn check_payload(data: &[u8]) -> Result<(), EngineError> {
     if data.len() > MAX_ENCRYPT_PAYLOAD {
@@ -943,7 +1004,7 @@ fn encrypt_inner(
     data: &[u8],
     certs: &[u8],
     options: &EncryptionOptions,
-    signer: Option<&pgp::packet::SecretSubkey>,
+    signer: Option<&dyn SigningKey>,
     now: SystemTime,
 ) -> Result<(EncryptionPlan, Vec<u8>), EngineError> {
     check_payload(data)?;
@@ -1035,15 +1096,7 @@ pub(super) fn inspect_subkeys(
                 .map(|d| secs(sub.key.created_at()) + u64::from(d.as_secs()));
             let fingerprint = fp(&sub.key);
             let can_sign_outbound = primary_ok && sign.is_some();
-            let signing_usability = if !can_sign_outbound {
-                SigningUsability::NotEligible
-            } else {
-                match secrets.get(&fingerprint) {
-                    None => SigningUsability::NoSecretKey,
-                    Some(params) if check_protection(params).is_ok() => SigningUsability::Usable,
-                    Some(_) => SigningUsability::NeedsReprotection,
-                }
-            };
+            let signing_usability = usability(can_sign_outbound, secrets.get(&fingerprint).copied());
             SubkeySummary {
                 fingerprint,
                 algorithm: algorithm_name(sub.key.algorithm()),
@@ -1056,6 +1109,29 @@ pub(super) fn inspect_subkeys(
             }
         })
         .collect()
+}
+
+/// The primary key's own outbound signing standing (see `primary_signing`).
+/// The secret's primary parameters count only if it is the same key.
+pub(super) fn inspect_primary(
+    state: &Cert<'_>,
+    secret: Option<&SignedSecretKey>,
+    now: SystemTime,
+) -> (bool, SigningUsability) {
+    let can_sign = primary_signing(state, now).is_ok();
+    let params = secret
+        .filter(|k| fp(&k.primary_key) == fp(&state.cert.primary_key))
+        .map(|k| k.primary_key.secret_params());
+    (can_sign, usability(can_sign, params))
+}
+
+fn usability(can_sign: bool, secret_params: Option<&SecretParams>) -> SigningUsability {
+    match secret_params {
+        _ if !can_sign => SigningUsability::NotEligible,
+        None => SigningUsability::NoSecretKey,
+        Some(params) if check_protection(params).is_ok() => SigningUsability::Usable,
+        Some(_) => SigningUsability::NeedsReprotection,
+    }
 }
 
 /// Stable names for the `algorithm` fields in key summaries: the names
@@ -1169,7 +1245,11 @@ mod tests {
             signer(key(), &own(), &SigningOptions::default(), b"wrong", now()),
             Err(EngineError::BadPassphrase)
         ));
-        let unlocked = signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap();
+        let Unlocked::Subkey(unlocked) =
+            signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap()
+        else {
+            panic!("the signing subkey is preferred")
+        };
         let unexpected_password =
             Password::from(|| -> Zeroizing<Vec<u8>> { panic!("second password derivation") });
         let sig = DetachedSignature::sign_binary_data(
@@ -1253,7 +1333,11 @@ mod tests {
             ));
         }
         // An unprotected key would sign with any passphrase.
-        let plain = signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap();
+        let Unlocked::Subkey(plain) =
+            signer(key(), &own(), &SigningOptions::default(), PW, now()).unwrap()
+        else {
+            panic!("the signing subkey is preferred")
+        };
         assert_eq!(
             check_protection(plain.secret_params()),
             Err(EngineError::PolicyViolation)

@@ -1207,6 +1207,43 @@ fn a_gnupg_signing_subkey_signs() {
     assert!(good_signer(&engine::verify_detached(data, &sig, &public, now()).unwrap()));
 }
 
+/// GnuPG's default key (Ed25519 [SC] + Cv25519, v4) signs outbound with its
+/// primary key once re-protected, and GnuPG verifies the signature.
+#[test]
+fn a_gnupg_default_key_signs_with_its_primary_key_after_reprotection() {
+    use engine::outbound::{self, SigningOptions, SigningUsability};
+    let gpg = Gpg::new();
+    let (secret, public) = gpg.generate("Alice <alice@example.org>");
+    let listing = String::from_utf8(gpg.run(&["--with-colons", "--list-keys", "alice@example.org"], b"")).unwrap();
+    let primary = listing.lines().find(|l| l.starts_with("fpr:")).unwrap().split(':').nth(9).unwrap().to_owned();
+    let summary = &engine::import_secret(&secret, now()).unwrap().keys[0];
+    assert_eq!((summary.version, summary.algorithm.as_str()), (4, "EdDSALegacy"));
+    assert_eq!(summary.fingerprint, primary);
+    assert!(summary.can_sign_outbound);
+    assert_eq!(summary.signing_usability, SigningUsability::NeedsReprotection);
+    let data = b"Content-Type: text/plain\r\n\r\nCiao from DreaMail\r\n";
+    let sign = |key: &[u8]| outbound::sign_detached(data, &public, key, b"pw", &SigningOptions::default(), now());
+    assert_eq!(sign(&secret), Err(EngineError::PolicyViolation));
+    let reprotected = outbound::reprotect_secret(&secret, b"", b"pw", now()).unwrap();
+    assert_eq!(reprotected.keys[0].signing_usability, SigningUsability::Usable);
+    let signature = sign(&reprotected.armored).unwrap();
+    let (sig, _) = <DetachedSignature as pgp::composed::Deserializable>::from_armor_single(
+        signature.as_slice()).unwrap();
+    let issuers: Vec<String> = sig.signature.issuer_fingerprint().iter()
+        .map(|f| f.as_bytes().iter().map(|b| format!("{b:02X}")).collect())
+        .collect();
+    assert_eq!(issuers, std::slice::from_ref(&primary));
+    assert!(good_signer(&engine::verify_detached(data, &signature, &public, now()).unwrap()));
+    let data_path = gpg.home.join("data");
+    let sig_path = gpg.home.join("data.asc");
+    std::fs::write(&data_path, data).unwrap();
+    std::fs::write(&sig_path, &signature).unwrap();
+    let status = String::from_utf8(gpg.run(&["--status-fd", "1", "--verify",
+        sig_path.to_str().unwrap(), data_path.to_str().unwrap()], b"")).unwrap();
+    let valid = status.lines().find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG ")).expect("gpg --verify");
+    assert_eq!(valid.split(' ').next(), Some(primary.as_str()), "{status}");
+}
+
 /// One subkey listed many times is judged once: the cost stays linear.
 #[test]
 fn a_subkey_listed_many_times_is_judged_once() {
