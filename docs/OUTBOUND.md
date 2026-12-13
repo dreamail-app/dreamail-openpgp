@@ -234,11 +234,14 @@ rule incoming verification uses); generated v6 primaries are
 certification-only and never sign. Owner decision DreaMail DEC-230 (amending
 DEC-097); capabilities report `v4_legacy_signing: true`.
 
-Encryption is unaffected: it still requires SEIPD v2 in the recipient's
-authenticated features and an X25519/P-256 subkey, so GnuPG keys (Cv25519, no
-SEIPD v2) are not encrypted to. Such a recipient, or sender, is refused with
-`no_common_algorithm` or `no_encryption_key` (formerly `policy_violation`,
-when the whole certificate was refused for its EdDSALegacy primary).
+The encryption policy is unchanged: it still requires SEIPD v2 in the
+recipient's authenticated features and an X25519/P-256 subkey, so GnuPG keys
+(Cv25519, no SEIPD v2) are not encrypted to. Such a recipient, or sender, is
+refused with `no_common_algorithm` or `no_encryption_key` (formerly
+`policy_violation`, when the whole certificate was refused for its
+EdDSALegacy primary). A v4 EdDSALegacy primary no longer refuses its
+certificate as such: one that advertises SEIPD v2 and AES-GCM and has an
+X25519/P-256 subkey is a recipient like any other.
 
 Encrypted signing keys, primary or subkey, must be protected as generated
 keys are: Argon2id with 64 MiB and 3 passes, 1 to 4 lanes, AES-256-GCM.

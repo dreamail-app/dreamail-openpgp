@@ -476,6 +476,83 @@ fn a_v4_primary_key_signs_only_with_the_sign_flag() {
     assert_eq!(summary.signing_usability, SigningUsability::NotEligible);
 }
 
+/// Outbound follows incoming verification: a newer direct-key signature
+/// that drops the sign flag stops the primary, even though its user-ID
+/// self-signature still grants signing.
+#[test]
+fn a_v4_primary_key_follows_its_newest_direct_key_signature() {
+    use pgp::packet::{KeyFlags, SignatureConfig, Subpacket};
+    let mut key = gnupg_shaped(false);
+    let mut flags = KeyFlags::default();
+    flags.set_certify(true);
+    let mut config = SignatureConfig::v4(SignatureType::Key, key.primary_key.algorithm(), HashAlgorithm::Sha256);
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::IssuerFingerprint(key.primary_key.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::SignatureCreationTime(
+            pgp::types::Timestamp::from_secs(1_799_999_000),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let direct = config
+        .sign_key(&key.primary_key, &Password::empty(), key.primary_key.public_key())
+        .unwrap();
+    key.details.direct_signatures.push(direct);
+    let public = key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap();
+    let input = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+    let result = reprotect_secret(&input, b"", PW, now()).unwrap();
+    assert_eq!(result.keys[0].validity, Validity::Valid);
+    assert!(!result.keys[0].can_sign_outbound);
+    assert_eq!(result.keys[0].signing_usability, SigningUsability::NotEligible);
+    assert_eq!(
+        sign_detached(b"data", &public, &result.armored, PW, &SigningOptions::default(), now()),
+        Err(EngineError::NoSigningKey)
+    );
+}
+
+/// An EdDSALegacy primary no longer refuses its certificate as such: a v4
+/// certificate that advertises SEIPD v2 and AES-GCM and has a native X25519
+/// subkey is a recipient. Encryption policy itself is unchanged.
+#[test]
+fn a_legacy_primary_with_a_native_x25519_subkey_is_an_encryption_recipient() {
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    let key = SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Mixed <mixed@example.org>".into())
+        .feature_seipd_v2(true)
+        .preferred_symmetric_algorithms([SymmetricKeyAlgorithm::AES256].into_iter().collect())
+        .preferred_aead_algorithms(
+            [(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Gcm)].into_iter().collect(),
+        )
+        .subkeys(vec![SubkeyParamsBuilder::default()
+            .key_type(KeyType::X25519)
+            .can_encrypt(EncryptionCaps::All)
+            .build()
+            .unwrap()])
+        .build()
+        .unwrap()
+        .generate(rand::thread_rng())
+        .unwrap();
+    let primary = hex_fingerprint(&key.primary_key);
+    let certs = [
+        key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap(),
+        bob().public_key.clone(),
+    ]
+    .concat();
+    let options = EncryptionOptions {
+        schema_version: 1,
+        recipient_fingerprints: vec![primary.clone()],
+        sender_fingerprint: bob().key.fingerprint.clone(),
+        encryption_keys: Default::default(),
+    };
+    let (plan, _) = encrypt(b"data", &certs, &options, now()).unwrap();
+    assert_eq!(plan.seipd_version, 2);
+    let selected = plan.recipients.iter().find(|r| r.fingerprint == primary).unwrap();
+    assert_eq!(selected.encryption_key_fingerprint, hex_fingerprint(&key.secret_subkeys[0].key));
+}
+
 #[test]
 fn a_revoked_signing_subkey_falls_back_to_the_primary_only_by_default() {
     use pgp::packet::{SignatureConfig, Subpacket};

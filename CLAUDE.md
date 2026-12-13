@@ -15,7 +15,7 @@ Rules specific to this repository:
 - Incoming and outbound OpenPGP operations (owner's decision, 28 November
   2026). Outbound policy v1: v6 keys, SHA-256, AES-GCM; no legacy fallback.
   Signing also accepts v4 EdDSALegacy keys and the primary key (DreaMail
-  DEC-230, 13 December 2026); encryption is unchanged.
+  DEC-230, 13 December 2026); the encryption policy is unchanged.
 - Never write cryptography by hand: everything cryptographic is rPGP's. The
   policy in `rust/src/engine.rs` (algorithms, hashes, validity, limits) is
   ours and is reviewed as security-critical code.
