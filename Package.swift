@@ -8,8 +8,8 @@
 // `version` and `checksum` below to that release. Consumers pin that commit.
 import PackageDescription
 
-let version = "0.3.3"
-let checksum = "4b2d84dbe71f2b5732d8248f8a60609dcc80510709fb3bff49a4681800fd3577"
+let version = "0.3.4"
+let checksum = "978136e91f4e34614d82b0540f09628e93f9941455948a7deb0e694e1ef721c9"
 
 let package = Package(
     name: "dreamail-openpgp",
