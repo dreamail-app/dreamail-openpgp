@@ -179,8 +179,10 @@ the existing generation policy: AES-256-GCM, Argon2id, 64 MiB, 3 passes,
 expiry and revocations are preserved. Public-only subkeys remain public-only.
 Expired/revoked certificates can be re-protected for archival use; broken or
 unsupported certificates are refused. Re-protection does not change algorithms,
-key versions, certificate validity or outbound eligibility: legacy EdDSA/RSA
-keys still do not become outbound signing keys.
+key versions, certificate validity or outbound eligibility. It is what makes an
+eligible imported key usable: a GnuPG key (v4 EdDSALegacy) exported unprotected
+or under CFB/iterated S2K is `needs_reprotection` until re-protected, and then
+signs. RSA keys never become outbound signing keys.
 
 The new passphrase must be nonempty; both passphrases are at most 1024 bytes.
 The old passphrase may be empty and is ignored for unprotected components.
@@ -217,13 +219,31 @@ Capabilities advertise `reprotect_secret` and `max_reprotect_components`.
 ```
 
 `{}` is valid: choose the newest usable signing subkey, with fingerprint as a
-deterministic tie-breaker. Explicit selection must be a full fingerprint,
-not a short key ID. This release signs with native Ed25519 or P-256 subkeys;
-it does not sign with a primary key or RSA/legacy EdDSA. Both the binding and
-signing subkey's back-signature must verify and be valid. Encrypted signing
-subkeys must be protected as generated keys are: Argon2id with 64 MiB and 3
-passes, 1 to 4 lanes, AES-256-GCM. Unprotected keys and any other protection
-are rejected (`policy_violation`) before a passphrase is tried.
+deterministic tie-breaker. When no subkey may sign, the primary key signs if
+it may (below). Explicit selection must be a full fingerprint, not a short key
+ID: the primary's fingerprint selects the primary key, a subkey's selects that
+subkey, which then never falls back to the primary (a revoked or expired
+selected subkey is an error). Accepted signing algorithms are native Ed25519,
+P-256 ECDSA and, for v4 keys only, EdDSALegacy Ed25519 (GnuPG's default,
+algorithm 22; RFC 9580 §9.1 reserves that encoding for v4). RSA and every other
+algorithm are refused. For a subkey, both the binding and the subkey's
+back-signature must verify and be valid. The primary key signs only if the
+certificate passes outbound policy, its current self-signature carries the
+sign flag, and the newest self-signature in force grants signing (the same
+rule incoming verification uses); generated v6 primaries are
+certification-only and never sign. Owner decision DreaMail DEC-230 (amending
+DEC-097); capabilities report `v4_legacy_signing: true`.
+
+Encryption is unaffected: it still requires SEIPD v2 in the recipient's
+authenticated features and an X25519/P-256 subkey, so GnuPG keys (Cv25519, no
+SEIPD v2) are not encrypted to. Such a recipient, or sender, is refused with
+`no_common_algorithm` or `no_encryption_key` (formerly `policy_violation`,
+when the whole certificate was refused for its EdDSALegacy primary).
+
+Encrypted signing keys, primary or subkey, must be protected as generated
+keys are: Argon2id with 64 MiB and 3 passes, 1 to 4 lanes, AES-256-GCM.
+Unprotected keys and any other protection are rejected (`policy_violation`)
+before a passphrase is tried; re-protect imported keys first.
 
 `certs` must hold the sender's own public certificate as the app currently
 stores it, exactly once. Validity, revocation and the signing subkey's binding
@@ -276,7 +296,10 @@ must match `sender_fingerprint`. Signing options are the same as detached
 signing; validation and algorithm negotiation are repeated at execution.
 
 `dm_pgp_inspect_keys` additionally reports the primary algorithm/version and
-public subkey metadata, including outbound usability. Algorithm names are
+public subkey metadata, including outbound usability. Each key summary also
+reports the primary key's own `can_sign_outbound` and `signing_usability`
+(same values as below, judged by the primary-key rule above; the secret
+key's primary counts only if its fingerprint matches). Algorithm names are
 fixed strings (`Ed25519`, `X25519`, `ECDSA`, `ECDH`, `EdDSALegacy`, `RSA`,
 ...); an algorithm without a name is `unknown_<number>` (RFC 9580 ID). Usability does not
 imply the app trusts that identity. It is false when primary policy or

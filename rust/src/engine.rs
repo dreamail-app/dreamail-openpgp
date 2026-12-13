@@ -95,6 +95,9 @@ pub struct KeySummary {
     pub created: u64,
     pub expires: Option<u64>,
     pub validity: Validity,
+    /// The primary key itself may sign outbound (see docs/OUTBOUND.md).
+    pub can_sign_outbound: bool,
+    pub signing_usability: outbound::SigningUsability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -511,6 +514,7 @@ impl<'a> Cert<'a> {
     }
 
     fn summary(&self, secret: Option<&SignedSecretKey>, now: SystemTime) -> KeySummary {
+        let (can_sign_outbound, signing_usability) = outbound::inspect_primary(self, secret, now);
         KeySummary {
             algorithm: outbound::algorithm_name(self.cert.primary_key.algorithm()),
             version: self.cert.primary_key.version().into(),
@@ -524,7 +528,20 @@ impl<'a> Cert<'a> {
             created: secs(self.cert.primary_key.created_at()),
             expires: self.expiration(now),
             validity: self.validity(now),
+            can_sign_outbound,
+            signing_usability,
         }
+    }
+
+    /// The primary key may sign data now: the newest self-signature already
+    /// made carries the sign flag and is in force (one dated beyond the clock
+    /// skew is not yet in effect). Incoming and outbound checks share it.
+    fn primary_may_sign(&self, now: SystemTime) -> bool {
+        self.grants
+            .iter()
+            .filter(|g| created(g) <= now_secs(now) + CLOCK_SKEW_SECS)
+            .max_by_key(|g| created(g))
+            .is_some_and(|g| g.key_flags().sign() && in_force(g, now, CLOCK_SKEW_SECS))
     }
 
     /// Keys that may have issued `sig` (by issuer subpacket), each with
@@ -540,14 +557,7 @@ impl<'a> Cert<'a> {
         let primary = &self.cert.primary_key;
         let mut out = Vec::new();
         if issuers.name(primary) {
-            // The newest self-signature already made carries the current key
-            // flags; one dated beyond the clock skew is not yet in effect.
-            let usable = self
-                .grants
-                .iter()
-                .filter(|g| created(g) <= now_secs(now) + CLOCK_SKEW_SECS)
-                .max_by_key(|g| created(g))
-                .is_some_and(|g| g.key_flags().sign() && in_force(g, now, CLOCK_SKEW_SECS));
+            let usable = self.primary_may_sign(now);
             out.push(Candidate { key: SigningKey::Primary(primary), usable });
         }
         // The same subkey may be listed more than once: it is judged once, on
