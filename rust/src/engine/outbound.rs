@@ -259,16 +259,13 @@ pub fn generate_key(
     {
         return Err(EngineError::InvalidOptions);
     }
-    if options.profile == Profile::V4Compatible {
-        return generate_v4(options, &pw, time, now);
-    }
     let (sign_type, encrypt_type) = match options.profile {
         Profile::Modern => (KeyType::Ed25519, KeyType::X25519),
         Profile::NistCurves => (
             KeyType::ECDSA(ECCCurve::P256),
             KeyType::ECDH(ECCCurve::P256),
         ),
-        Profile::V4Compatible => return Err(EngineError::Internal),
+        Profile::V4Compatible => return generate_v4(options, &pw, time, now),
     };
     let make_subkey = |kind, sign| {
         SubkeyParamsBuilder::default()
@@ -480,7 +477,9 @@ fn cert_metadata(cert: &SignedPublicKey, now: SystemTime) -> Result<&Signature, 
     // policy refuses such a certificate rather than merging it.
     let mut subkeys = std::collections::HashSet::new();
     if secs(cert.primary_key.created_at()) > now_secs(now)
-        || !(allowed_signing(&cert.primary_key) || strong_rsa(&cert.primary_key))
+        || !(allowed_signing(&cert.primary_key)
+            || (cert.primary_key.algorithm() == PublicKeyAlgorithm::RSA
+                && strong_rsa(&cert.primary_key)))
         || !state.users.iter().any(|(_, revoked)| !revoked)
         || !cert.public_subkeys.iter().all(|s| subkeys.insert(fp(&s.key)))
     {
@@ -1348,6 +1347,45 @@ mod tests {
         }
         assert_eq!(check_reprotection_input(KeyVersion::V5, key().primary_key.secret_params()),
             Err(EngineError::PolicyViolation));
+    }
+
+    /// RSA encrypts only as algorithm 1 or 2, on a v4 key, from 3072 bits.
+    #[test]
+    fn rsa_encryption_needs_a_v4_encrypt_capable_key_of_3072_bits() {
+        use pgp::composed::{KeyType, SecretKeyParamsBuilder};
+        use pgp::packet::{PubKeyInner, PublicSubkey};
+        let params = |bits| {
+            SecretKeyParamsBuilder::default()
+                .key_type(KeyType::Rsa(bits))
+                .can_certify(true)
+                .primary_user_id("RSA <rsa@example.org>".into())
+                .build()
+                .unwrap()
+                .generate(rand::thread_rng())
+                .unwrap()
+                .primary_key
+                .public_params()
+                .clone()
+        };
+        let (strong, weak) = (params(3072), params(2048));
+        let subkey = |version, algorithm, params: &PublicParams| {
+            PublicSubkey::from_inner(
+                PubKeyInner::new(version, algorithm, Timestamp::from_secs(1), None, params.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for (version, algorithm, params, accepted) in [
+            (KeyVersion::V4, PublicKeyAlgorithm::RSA, &strong, true),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSAEncrypt, &strong, true),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSASign, &strong, false),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSA, &weak, false),
+            (KeyVersion::V6, PublicKeyAlgorithm::RSA, &strong, false),
+        ] {
+            let key = subkey(version, algorithm, params);
+            assert_eq!(allowed_encryption(&key), accepted, "{version:?} {algorithm:?}");
+            assert!(!allowed_signing(&key));
+        }
     }
 
     #[test]
