@@ -1334,6 +1334,23 @@ fn negotiation_requires_authenticated_common_gcm_and_no_legacy_fallback() {
         plan_encryption(&certs, &enc_options(), now()),
         Err(EngineError::NoCommonAlgorithm)
     );
+    // A v6 key without SEIPD v2 is read as one without it: SEIPD v1 for
+    // everyone, AES-256 (DEC-234: any key without the feature).
+    let mut no_v2 = public(&bob().public_key);
+    metadata(&mut no_v2, |config| {
+        for p in &mut config.hashed_subpackets {
+            if let SubpacketData::Features(ref mut f) = p.data {
+                *f = pgp::packet::Features::from(&[0x01u8][..]);
+            }
+        }
+    });
+    let certs = [
+        alice().public_key.as_slice(),
+        no_v2.to_armored_bytes(ArmorOptions::default()).unwrap().as_slice(),
+    ]
+    .concat();
+    let plan = plan_encryption(&certs, &enc_options(), now()).unwrap();
+    assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"));
     let mut tampered = public(&bob().public_key);
     let mut config = tampered.details.direct_signatures[0]
         .config()
