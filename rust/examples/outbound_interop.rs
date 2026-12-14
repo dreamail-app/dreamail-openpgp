@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let profile = match args.next().as_deref() {
         None | Some("modern") => Profile::Modern,
         Some("nist_curves") => Profile::NistCurves,
+        Some("v4_compatible") => Profile::V4Compatible,
         _ => return Err("unknown profile".into()),
     };
     let now = SystemTime::now();

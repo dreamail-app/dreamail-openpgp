@@ -1244,6 +1244,83 @@ fn a_gnupg_default_key_signs_with_its_primary_key_after_reprotection() {
     assert_eq!(valid.split(' ').next(), Some(primary.as_str()), "{status}");
 }
 
+/// A `v4_compatible` key for the GnuPG tests, with the real clock.
+fn v4_compatible(uid: &str) -> engine::outbound::GeneratedKeyMaterial {
+    use engine::outbound::{generate_key, KeyGenerationOptions, Profile, DEFAULT_EXPIRY_SECS};
+    let options = KeyGenerationOptions {
+        schema_version: 1,
+        profile: Profile::V4Compatible,
+        user_id: uid.into(),
+        expires_in_secs: DEFAULT_EXPIRY_SECS,
+    };
+    generate_key(&options, b"pw", now()).unwrap()
+}
+
+fn gpg_fingerprint(gpg: &Gpg, uid: &str) -> String {
+    let listing = String::from_utf8(gpg.run(&["--with-colons", "--list-keys", uid], b"")).unwrap();
+    listing.lines().find(|l| l.starts_with("fpr:")).unwrap().split(':').nth(9).unwrap().to_owned()
+}
+
+/// DreaMail encrypts and signs, from a `v4_compatible` key, to GnuPG's
+/// default key (Ed25519 + Cv25519) and to an RSA-3072 key: SEIPD v1, and
+/// GnuPG decrypts and reports VALIDSIG for the sender's primary key.
+#[test]
+fn gnupg_decrypts_and_verifies_dreamail_messages_to_v4_keys() {
+    use engine::outbound::{self, EncryptionOptions, SigningOptions};
+    let gpg = Gpg::new();
+    let sender = v4_compatible("Sender <sender@example.org>");
+    gpg.run(&["--import"], &sender.public_key);
+    gpg.generate("Ed <ed@example.org>");
+    gpg.run(&["--quick-generate-key", "RSA <rsa@example.org>", "rsa3072", "cert,sign", "never"], b"");
+    gpg.run(&["--quick-add-key", &gpg_fingerprint(&gpg, "rsa@example.org"), "rsa3072", "encr", "never"], b"");
+    let data = b"Content-Type: text/plain\r\n\r\nCiao GnuPG, from DreaMail\r\n";
+    for uid in ["ed@example.org", "rsa@example.org"] {
+        let public = gpg.run(&["--armor", "--export", uid], b"");
+        let certs = [public.as_slice(), sender.public_key.as_slice()].concat();
+        let options = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![gpg_fingerprint(&gpg, uid)],
+            sender_fingerprint: sender.key.fingerprint.clone(),
+            encryption_keys: Default::default(),
+        };
+        let (plan, message) = outbound::sign_encrypt(data, &certs, &options, &sender.secret_key, b"pw",
+            &SigningOptions::default(), now()).unwrap();
+        assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"), "{uid}");
+        let output = gpg.home.join(format!("{uid}.out"));
+        let status = String::from_utf8(gpg.run(&["--status-fd", "1", "--output", output.to_str().unwrap(),
+            "--decrypt"], &message)).unwrap();
+        assert!(status.lines().any(|l| l == "[GNUPG:] DECRYPTION_OKAY"), "{uid}: {status}");
+        let valid = status.lines().find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG ")).expect("VALIDSIG");
+        assert_eq!(valid.split(' ').next(), Some(sender.key.fingerprint.as_str()), "{uid}: {status}");
+        assert_eq!(std::fs::read(&output).unwrap(), data, "{uid}");
+        // GnuPG reads the encryption-only form as well.
+        let (_, message) = outbound::encrypt(data, &certs, &options, now()).unwrap();
+        let output = gpg.home.join(format!("{uid}.plain"));
+        gpg.run(&["--output", output.to_str().unwrap(), "--decrypt"], &message);
+        assert_eq!(std::fs::read(&output).unwrap(), data, "{uid}");
+    }
+}
+
+/// A generated `v4_compatible` public key imports into GnuPG, which then
+/// encrypts (and signs) to it in SEIPD v1, and DreaMail decrypts.
+#[test]
+fn gnupg_encrypts_to_a_generated_v4_compatible_key() {
+    let gpg = Gpg::new();
+    let carol = v4_compatible("Carol <carol@example.org>");
+    let status = String::from_utf8(gpg.run(&["--status-fd", "1", "--import"], &carol.public_key)).unwrap();
+    assert!(status.lines().any(|l| l.starts_with("[GNUPG:] IMPORT_OK 1 ")), "{status}");
+    let (_, gnupg_public) = gpg.generate("Ed <ed@example.org>");
+    let plaintext = [b'z'; 3000];
+    let msg = gpg.encrypt("carol@example.org", &["--compress-algo", "none"], &plaintext);
+    assert_eq!(tags(&msg), [1, 18]);
+    let out = engine::decrypt(&msg, &carol.secret_key, b"pw", &carol.public_key, now()).unwrap();
+    assert_eq!(out.plaintext.as_slice(), &plaintext[..]);
+    let msg = gpg.encrypt("carol@example.org", &["--sign", "--local-user", "ed@example.org"], &plaintext);
+    let out = engine::decrypt(&msg, &carol.secret_key, b"pw", &gnupg_public, now()).unwrap();
+    assert_eq!(out.plaintext.as_slice(), &plaintext[..]);
+    assert!(good_signer(&out.signatures));
+}
+
 /// One subkey listed many times is judged once: the cost stays linear.
 #[test]
 fn a_subkey_listed_many_times_is_judged_once() {

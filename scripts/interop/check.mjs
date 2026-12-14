@@ -1,4 +1,5 @@
-// Independent, bidirectional v6/GCM interoperability, with runtime dummy keys.
+// Independent, bidirectional interoperability (v6/GCM, and v4/SEIPD v1 for
+// the v4_compatible profile), with runtime dummy keys.
 import * as pgp from 'openpgp';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,4 +21,13 @@ const config = { aeadProtect: true, preferredAEADAlgorithm: pgp.enums.aead.gcm, 
 const signature = await pgp.sign({ message: await pgp.createMessage({ binary: data }), signingKeys: privateKey, detached: true, config });
 const encrypted = await pgp.encrypt({ message: await pgp.createMessage({ binary: data }), encryptionKeys: publicKey, config });
 const signed_encrypted = await pgp.encrypt({ message: await pgp.createMessage({ binary: data }), encryptionKeys: publicKey, signingKeys: privateKey, config });
+// aeadProtect sends SEIPD v2 only to keys that advertise it: a v4_compatible
+// key advertises SEIPD v1 only, so both directions must be SEIPD v1 there.
+const seipd = publicKey.keyPacket.version === 4 ? 1 : 2;
+for (const armoredMessage of [source.encrypted, source.signed_encrypted, encrypted, signed_encrypted]) {
+    const message = await pgp.readMessage({ armoredMessage });
+    const container = message.packets.filterByTag(pgp.enums.packet.symEncryptedIntegrityProtectedData);
+    assert.equal(container.length, 1);
+    assert.equal(container[0].version, seipd);
+}
 await writeFile(join(directory, 'js.json'), JSON.stringify({ signature, encrypted, signed_encrypted }), { mode: 0o600 });

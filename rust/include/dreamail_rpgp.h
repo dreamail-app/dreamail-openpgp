@@ -74,6 +74,8 @@ DMResult dm_pgp_reprotect_secret(DMInput secret, DMInput old_passphrase,
 void dm_pgp_free_key_material(DMKeyMaterialResult result);
 DMResult dm_pgp_sign_detached(DMInput data, DMInput certs, DMInput secret,
                               DMInput passphrase, DMInput options, int64_t now_unix);
+// The plan (also returned by encrypt and sign_encrypt) reports seipd_version
+// 2 (aead "gcm") or 1 (aead "none": a key lacks SEIPD v2), cipher aes256/aes128.
 DMResult dm_pgp_plan_encryption(DMInput certs, DMInput options, int64_t now_unix);
 DMResult dm_pgp_encrypt(DMInput data, DMInput certs, DMInput options, int64_t now_unix);
 DMResult dm_pgp_sign_encrypt(DMInput data, DMInput certs, DMInput options,

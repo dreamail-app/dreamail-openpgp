@@ -51,7 +51,7 @@ jobs:
       - name: Check outbound interoperability with OpenPGP.js
         run: |
           npm ci --ignore-scripts --prefix ../scripts/interop
-          for profile in modern nist_curves; do
+          for profile in modern nist_curves v4_compatible; do
             scratch=$(mktemp -d "$RUNNER_TEMP/outbound-$profile.XXXXXX")
             cargo run --locked --offline --example outbound_interop -- export "$scratch" "$profile"
             node ../scripts/interop/check.mjs "$scratch"

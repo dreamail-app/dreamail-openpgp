@@ -13,9 +13,11 @@ change here is Standard (CI, dependencies, release, `engine.rs`).
 Rules specific to this repository:
 
 - Incoming and outbound OpenPGP operations (owner's decision, 28 November
-  2026). Outbound policy v1: v6 keys, SHA-256, AES-GCM; no legacy fallback.
-  Signing also accepts v4 EdDSALegacy keys and the primary key (DreaMail
-  DEC-230, 13 December 2026); the encryption policy is unchanged.
+  2026). Outbound policy v1: v6 keys, SHA-256, AES-GCM. Signing also accepts
+  v4 EdDSALegacy keys and the primary key (DreaMail DEC-230, 13 December
+  2026). Encryption also accepts v4 keys, Cv25519 or RSA of 3072 bits or
+  more, with SEIPD v1 (MDC) whenever a key lacks SEIPD v2, and generation
+  has a `v4_compatible` profile (DreaMail DEC-234, 14 December 2026).
 - Never write cryptography by hand: everything cryptographic is rPGP's. The
   policy in `rust/src/engine.rs` (algorithms, hashes, validity, limits) is
   ours and is reviewed as security-critical code.
