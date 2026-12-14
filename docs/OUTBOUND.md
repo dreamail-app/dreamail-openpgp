@@ -9,10 +9,13 @@ The owner approved this scope extension on 28 November 2026.
 
 - `modern`: v6 Ed25519 certification primary, separate Ed25519 signing subkey
   and X25519 encryption subkey. `nist_curves` substitutes ECDSA/ECDH P-256.
+  `v4_compatible` makes GnuPG's v4 layout (below).
 - SHA-256 for all newly generated signatures, including certifications,
   bindings and revocations. Caller-provided clock, two-year expiry by default.
 - SEIPD v2, AES-256-GCM; AES-128-GCM only when it is the strongest common
-  permitted recipient preference. No compression or legacy fallback.
+  permitted recipient preference. When any key (recipient or sender) does
+  not advertise SEIPD v2, the whole message is SEIPD v1 with an MDC, AES-256
+  or else AES-128 (owner decision DreaMail DEC-234). No compression.
 - Every generated secret component: Argon2id (64 MiB, 3 passes, parallelism 1)
   and AES-256-GCM. Independent random salt/nonce for each component.
 - Revocation output: an armored public certificate with a valid primary-key
@@ -20,9 +23,11 @@ The owner approved this scope extension on 28 November 2026.
 
 `modern` is not a claim of NIST/FIPS validation. X25519 and Argon2id are not
 an assertion of NIST approval. Even the `nist_curves` profile does not provide
-FIPS module validation. Outbound RSA key transport (PKCS#1 v1.5), legacy
-hashes and unauthenticated encryption are not offered. Incoming historical
-mail retains its separate policy.
+FIPS module validation. Legacy hashes and encryption without integrity
+protection are not offered. RSA key transport (PKCS#1 v1.5, as OpenPGP
+defines it) is used only for v4 RSA recipients of 3072 bits or more, and
+SEIPD v1 only when a key does not advertise SEIPD v2 (DEC-234). Incoming
+historical mail retains its separate policy.
 
 The modern profile is deliberately restrictive: no assumption is made that
 all versions of Thunderbird, eM Client, GPG Mail, GnuPG or KMail can read it.
@@ -91,6 +96,24 @@ control characters, user IDs over 1024 UTF-8 bytes, zero expiry and expiry
 beyond ten years. Outbound timestamps must fit OpenPGP's 32-bit time range.
 Returns public/secret/revocation material and `key`, `profile`, `policy_version`
 in JSON. Persist the protected key and backup before enabling it for sending.
+
+Profiles:
+
+| Profile | Primary | Subkeys | Features |
+|---|---|---|---|
+| `modern` (default) | v6 Ed25519, certify | v6 Ed25519 sign, v6 X25519 encrypt | SEIPD v2, AES-256/128-GCM |
+| `nist_curves` | v6 ECDSA P-256, certify | v6 ECDSA P-256 sign, v6 ECDH P-256 encrypt | SEIPD v2, AES-256/128-GCM |
+| `v4_compatible` | v4 Ed25519 (EdDSALegacy), certify and sign | v4 Cv25519 ECDH encrypt (KDF SHA-256, AES-128) | SEIPD v1 only, no AEAD preferences |
+
+`v4_compatible` is GnuPG's default [SC] + [E] layout, for correspondents
+whose software reads only v4 keys: its features make GnuPG (and OpenPGP.js
+with `aeadProtect`) answer in SEIPD v1, which they read too. All profiles
+prefer AES-256 then AES-128 and SHA-256, SHA-384, SHA-512, and protect every
+secret component the same way (Argon2id, AES-256-GCM, S2K usage 253).
+GnuPG 2.4 cannot import that protection: `gpg --import` of a generated
+secret key fails ("read_block: read error: Not implemented", "Invalid
+keyring") and imports nothing. A GnuPG-format secret export is out of
+scope; the public key imports into GnuPG normally.
 
 ### `dm_pgp_merge_certificates(stored, update, now_unix)`
 
@@ -234,14 +257,19 @@ rule incoming verification uses); generated v6 primaries are
 certification-only and never sign. Owner decision DreaMail DEC-230 (amending
 DEC-097); capabilities report `v4_legacy_signing: true`.
 
-The encryption policy is unchanged: it still requires SEIPD v2 in the
-recipient's authenticated features and an X25519/P-256 subkey, so GnuPG keys
-(Cv25519, no SEIPD v2) are not encrypted to. Such a recipient, or sender, is
-refused with `no_common_algorithm` or `no_encryption_key` (formerly
-`policy_violation`, when the whole certificate was refused for its
-EdDSALegacy primary). A v4 EdDSALegacy primary no longer refuses its
-certificate as such: one that advertises SEIPD v2 and AES-GCM and has an
-X25519/P-256 subkey is a recipient like any other.
+Encryption to v4 keys (owner decision DreaMail DEC-234, amending DEC-097 and
+DEC-230): GnuPG keys are recipients and senders. Accepted encryption
+subkeys are native X25519 and P-256 ECDH and, on v4 keys only, Cv25519 ECDH
+(Curve25519Legacy, GnuPG's default) and RSA (algorithm 1 or 2) with a
+modulus of 3072 bits or more (`rsa_min_bits`). A certificate's primary key
+may be RSA of 3072 bits or more (GnuPG's RSA layout), but RSA never signs
+outbound. RSA under 3072 bits and every other algorithm are refused. A
+GnuPG key does not advertise SEIPD v2, so messages that include one are
+SEIPD v1 (see the plan rules below); capabilities report `v4_encryption: true`.
+Known limit (as for X25519 before): rPGP 0.21.1 does not reject a
+low-order Curve25519 recipient point when encrypting, so a recipient who
+publishes such a key exposes that message; only that recipient's own key
+can cause it.
 
 Encrypted signing keys, primary or subkey, must be protected as generated
 keys are: Argon2id with 64 MiB and 3 passes, 1 to 4 lanes, AES-256-GCM.
@@ -270,17 +298,29 @@ JSON reports `hash: "sha256"`; build `multipart/signed` in the app afterward.
 The first two fingerprint fields are required; `encryption_keys` is optional.
 Keys in that map must be canonical uppercase primary fingerprints from the
 selected set. Other fingerprint values accept either case. Without a subkey
-pin, select the newest valid X25519/P-256 encryption subkey. Certificates with
-missing or invalid bindings, revocations, expiry or future creation times do
-not become usable. Only authenticated preferences with SEIPD v2 and a common
-AES/GCM pair are eligible. Extra certificates in a bundle are never added as
-recipients automatically. Duplicate certificates for a selected fingerprint
-are rejected; the app must merge certificate updates before calling.
+pin, select the newest valid accepted encryption subkey (above). Certificates
+with missing or invalid bindings, revocations, expiry or future creation
+times do not become usable. Only authenticated preferences count, and one
+container is chosen for every key, recipients and sender:
+
+- every key advertises SEIPD v2 (feature 0x08; GnuPG's 0x02 does not count):
+  SEIPD v2 with AES-256-GCM, else AES-128-GCM, if every key lists that pair;
+  otherwise `no_common_algorithm` (no fallback to SEIPD v1);
+- any key without SEIPD v2: SEIPD v1 with an MDC, AES-256 if every key lists
+  it, else AES-128 if every key lists it, else `no_common_algorithm`. v6
+  recipients in such a message get v3 PKESKs, as RFC 9580 allows.
+
+Extra certificates in a bundle are never added as recipients automatically.
+Duplicate certificates for a selected fingerprint are rejected; the app must
+merge certificate updates before calling.
 
 The supplied fingerprints are the **app's explicit acceptance decision**.
 The engine cannot infer trust or email ownership from a public key. Sender
-is always included and deduplicated. The plan reports `cipher`, `aead`,
-`seipd_version`, `policy_version` and the primary/subkey fingerprints selected.
+is always included and deduplicated. The plan reports `cipher` (`aes256` or
+`aes128`), `aead` (`gcm`, or `none` for SEIPD v1), `seipd_version` (2 or 1),
+`policy_version` and the primary/subkey fingerprints selected. An app that
+accepts only `seipd_version` 2 must be updated before it uses release
+0.4.0 (the policy version stays 1, so existing options remain valid).
 It is informational; encryption repeats all validation against its inputs.
 A planner failure is an error code, not a partial list of accepted recipients.
 
@@ -369,17 +409,22 @@ belong in the DreaMail app repository.
 ## Verification and release
 
 `cargo test --locked --offline` runs existing receiver regressions plus
-`tests/outbound.rs`: both generation profiles, protection/revocation/expiry,
+`tests/outbound.rs`: every generation profile, protection/revocation/expiry,
 signing and alteration detection, multi-recipient encryption including self,
-authenticated negotiation, errors/limits and every new ABI entry point.
-Tests generate their keys at runtime. No fixtures containing key material
-are committed. GnuPG 2.4 is still required by the pre-existing interop suite.
+authenticated negotiation (SEIPD v2 and v1, mixed v4 and v6 recipients, RSA
+size limits), errors/limits and every new ABI entry point. Tests generate
+their keys at runtime. No fixtures containing key material are committed.
+GnuPG 2.4 is required by the interop suite in `tests/engine.rs`, which also
+checks that GnuPG decrypts and verifies DreaMail's SEIPD v1 messages to its
+default Ed25519 key and to an RSA-3072 key, and that a generated
+`v4_compatible` public key imports into GnuPG, which encrypts to it.
 
 Use `scripts/build-xcframework.sh` for both Apple architectures. The symbol
 check includes all new functions. Release only through the existing workflow;
 update the package version/checksum only after that workflow publishes them.
-The CI also runs bidirectional, independent OpenPGP.js 6.3.3 checks for both
-profiles (`scripts/interop` has a test-only npm lockfile). To run manually:
+The CI also runs bidirectional, independent OpenPGP.js 6.3.3 checks for every
+profile (`scripts/interop` has a test-only npm lockfile); for `v4_compatible`
+it also checks that both directions use SEIPD v1. To run manually:
 
 ```sh
 npm ci --ignore-scripts --prefix scripts/interop
@@ -387,7 +432,7 @@ npm ci --ignore-scripts --prefix scripts/interop
 (cd rust && cargo run --locked --offline --example outbound_interop -- export "$scratch" modern)
 node scripts/interop/check.mjs "$scratch"
 (cd rust && cargo run --locked --offline --example outbound_interop -- verify "$scratch" modern)
-# Repeat with nist_curves and a fresh scratch directory.
+# Repeat with nist_curves and v4_compatible, each in a fresh scratch directory.
 ```
 
 The example writes only dummy runtime keys to that explicitly chosen

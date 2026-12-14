@@ -29,6 +29,9 @@ pub const MAX_REPROTECT_COMPONENTS: usize = 32;
 /// (about 4/3 larger, plus line breaks) stays within `MAX_INPUT`, so our own
 /// receiver reads it.
 pub const MAX_ENCRYPT_PAYLOAD: usize = 32 * 1024 * 1024;
+/// Smallest RSA modulus a v4 recipient may have (RFC 9580 §12.4: 3072 bits
+/// or more for new keys; NIST SP 800-57 rates it at 128-bit strength).
+pub const RSA_MIN_BITS: usize = 3072;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +39,10 @@ pub enum Profile {
     #[default]
     Modern,
     NistCurves,
+    /// GnuPG's layout, for correspondents whose software reads only v4 keys
+    /// and SEIPD v1: an Ed25519 (EdDSALegacy) [SC] primary key and a Cv25519
+    /// (ECDH) encryption subkey, both v4.
+    V4Compatible,
 }
 fn schema() -> u32 {
     POLICY_VERSION
@@ -105,9 +112,10 @@ pub struct EncryptionPlan {
 
 pub fn capabilities() -> serde_json::Value {
     serde_json::json!({"schema_version": 1, "policy_version": POLICY_VERSION,
-        "profiles": ["modern", "nist_curves"], "default_profile": "modern",
-        "key_version": 6, "hash": "sha256", "ciphers": ["aes256", "aes128"],
-        "aead": "gcm", "seipd_version": 2, "compression": false,
+        "profiles": ["modern", "nist_curves", "v4_compatible"], "default_profile": "modern",
+        "key_version": 6, "key_versions": [6, 4], "hash": "sha256", "ciphers": ["aes256", "aes128"],
+        "aead": "gcm", "seipd_version": 2, "seipd_versions": [2, 1], "compression": false,
+        "v4_encryption": true, "rsa_min_bits": RSA_MIN_BITS,
         "secret_key_protection": {"cipher":"aes256", "aead":"gcm", "s2k":"argon2id", "memory_kib":65536, "passes":3, "parallelism":1},
         "default_expiry_secs": DEFAULT_EXPIRY_SECS, "max_recipients": MAX_SESSION_KEYS,
         "max_key_input": MAX_KEY_INPUT, "max_payload": MAX_ENCRYPT_PAYLOAD,
@@ -257,6 +265,7 @@ pub fn generate_key(
             KeyType::ECDSA(ECCCurve::P256),
             KeyType::ECDH(ECCCurve::P256),
         ),
+        Profile::V4Compatible => return generate_v4(options, &pw, time, now),
     };
     let make_subkey = |kind, sign| {
         SubkeyParamsBuilder::default()
@@ -272,7 +281,7 @@ pub fn generate_key(
             .build()
             .map_err(|_| EngineError::Internal)
     };
-    let mut key = SecretKeyParamsBuilder::default()
+    let key = SecretKeyParamsBuilder::default()
         .version(KeyVersion::V6)
         .key_type(sign_type.clone())
         .created_at(time)
@@ -311,6 +320,64 @@ pub fn generate_key(
         .map_err(|_| EngineError::Internal)?
         .generate(rng()?)
         .map_err(|_| EngineError::Internal)?;
+    finish_generated(key, options, &pw, time, now)
+}
+
+/// The `v4_compatible` profile: GnuPG's default layout. The primary key
+/// certifies and signs (outbound signing accepts it since DEC-230); the
+/// Cv25519 subkey uses rPGP's KDF parameters for the curve (SHA-256,
+/// AES-128), as GnuPG does. It advertises SEIPD v1 only and no AEAD
+/// preferences, so GnuPG correspondents encrypt replies they can read.
+fn generate_v4(
+    options: &KeyGenerationOptions,
+    pw: &Password,
+    time: Timestamp,
+    now: SystemTime,
+) -> Result<GeneratedKeyMaterial, EngineError> {
+    let key = SecretKeyParamsBuilder::default()
+        .version(KeyVersion::V4)
+        .key_type(KeyType::Ed25519Legacy)
+        .created_at(time)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id(options.user_id.clone())
+        .feature_seipd_v1(true)
+        .feature_seipd_v2(false)
+        .preferred_symmetric_algorithms(
+            [SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES128]
+                .into_iter()
+                .collect(),
+        )
+        .preferred_hash_algorithms(
+            [
+                HashAlgorithm::Sha256,
+                HashAlgorithm::Sha384,
+                HashAlgorithm::Sha512,
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .subkeys(vec![SubkeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+            .created_at(time)
+            .can_encrypt(EncryptionCaps::All)
+            .build()
+            .map_err(|_| EngineError::Internal)?])
+        .build()
+        .map_err(|_| EngineError::Internal)?
+        .generate(rng()?)
+        .map_err(|_| EngineError::Internal)?;
+    finish_generated(key, options, pw, time, now)
+}
+
+fn finish_generated(
+    mut key: SignedSecretKey,
+    options: &KeyGenerationOptions,
+    pw: &Password,
+    time: Timestamp,
+    now: SystemTime,
+) -> Result<GeneratedKeyMaterial, EngineError> {
     // The upstream builder uses wall-clock signature times. Re-sign all components
     // with the caller's clock, SHA-256 and explicit expiry before protecting them.
     let empty = Password::empty();
@@ -373,11 +440,11 @@ pub fn generate_key(
             .map_err(|_| EngineError::Internal)?,
     );
     key.primary_key
-        .set_password_with_s2k(&pw, protection()?)
+        .set_password_with_s2k(pw, protection()?)
         .map_err(|_| EngineError::Internal)?;
     for sub in &mut key.secret_subkeys {
         sub.key
-            .set_password_with_s2k(&pw, protection()?)
+            .set_password_with_s2k(pw, protection()?)
             .map_err(|_| EngineError::Internal)?;
     }
     Ok(GeneratedKeyMaterial {
@@ -410,7 +477,9 @@ fn cert_metadata(cert: &SignedPublicKey, now: SystemTime) -> Result<&Signature, 
     // policy refuses such a certificate rather than merging it.
     let mut subkeys = std::collections::HashSet::new();
     if secs(cert.primary_key.created_at()) > now_secs(now)
-        || !allowed_signing(&cert.primary_key)
+        || !(allowed_signing(&cert.primary_key)
+            || (cert.primary_key.algorithm() == PublicKeyAlgorithm::RSA
+                && strong_rsa(&cert.primary_key)))
         || !state.users.iter().any(|(_, revoked)| !revoked)
         || !cert.public_subkeys.iter().all(|s| subkeys.insert(fp(&s.key)))
     {
@@ -462,12 +531,37 @@ fn allowed_signing(key: &impl KeyDetails) -> bool {
         _ => false,
     }
 }
+/// Native X25519 and P-256 ECDH; on v4 keys also GnuPG's Cv25519 ECDH
+/// (Curve25519Legacy, RFC 9580 §9.2: v4 only) and RSA of `RSA_MIN_BITS` or
+/// more.
 fn allowed_encryption(key: &impl KeyDetails) -> bool {
     match key.public_params() {
         PublicParams::X25519(_) => true,
-        PublicParams::ECDH(p) => p.curve() == ECCCurve::P256,
+        PublicParams::ECDH(p) => match p.curve() {
+            ECCCurve::P256 => true,
+            ECCCurve::Curve25519Legacy => key.version() == KeyVersion::V4,
+            _ => false,
+        },
+        PublicParams::RSA(_) => {
+            matches!(key.algorithm(), PublicKeyAlgorithm::RSA | PublicKeyAlgorithm::RSAEncrypt)
+                && strong_rsa(key)
+        }
         _ => false,
     }
+}
+/// A v4 RSA key with a modulus of `RSA_MIN_BITS` or more. It may be a
+/// certificate's primary key (GnuPG's RSA layout) or an encryption subkey;
+/// outbound policy never signs with RSA.
+fn strong_rsa(key: &impl KeyDetails) -> bool {
+    let PublicParams::RSA(p) = key.public_params() else {
+        return false;
+    };
+    // The serialized parameters begin with the modulus as an MPI, whose
+    // two-octet header is its exact bit length (RFC 9580 §3.2).
+    let bits = pgp::ser::Serialize::to_bytes(p)
+        .ok()
+        .and_then(|b| Some(usize::from(u16::from_be_bytes([*b.first()?, *b.get(1)?]))));
+    key.version() == KeyVersion::V4 && bits.is_some_and(|bits| bits >= RSA_MIN_BITS)
 }
 fn binding<'a>(
     cert: &SignedPublicKey,
@@ -725,7 +819,10 @@ pub fn reprotect_secret(
 /// policy, its current self-signature carries the sign flag, and the
 /// incoming rule (`Cert::primary_may_sign`) agrees.
 fn primary_signing(state: &Cert<'_>, now: SystemTime) -> Result<(), EngineError> {
-    if cert_metadata(state.cert, now)?.key_flags().sign() && state.primary_may_sign(now) {
+    if cert_metadata(state.cert, now)?.key_flags().sign()
+        && allowed_signing(&state.cert.primary_key)
+        && state.primary_may_sign(now)
+    {
         Ok(())
     } else {
         Err(EngineError::NoSigningKey)
@@ -860,11 +957,18 @@ pub fn sign_detached(
         .map_err(|_| EngineError::Internal)
 }
 
+/// The negotiated container: SEIPD v2 with AES-GCM, or SEIPD v1 (MDC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Container {
+    cipher: SymmetricKeyAlgorithm,
+    seipd_v2: bool,
+}
+
 fn prepare(
     certs: &[u8],
     options: &EncryptionOptions,
     now: SystemTime,
-) -> Result<(Vec<SignedPublicKey>, Vec<usize>, SymmetricKeyAlgorithm), EngineError> {
+) -> Result<(Vec<SignedPublicKey>, Vec<usize>, Container), EngineError> {
     check_schema(options.schema_version)?;
     clock(now)?;
     if certs.len() > MAX_KEY_INPUT
@@ -897,8 +1001,10 @@ fn prepare(
     }
     let mut selected = Vec::new();
     let mut indices = Vec::new();
-    let mut aes256 = true;
-    let mut aes128 = true;
+    // SEIPD v2 only when every key advertises it (feature 0x08; GnuPG's
+    // 0x02 does not count), then with a GCM pair all of them list.
+    let mut all_v2 = true;
+    let (mut gcm256, mut gcm128, mut aes256, mut aes128) = (true, true, true, true);
     for fingerprint in &fingerprints {
         let mut matches = public.iter().filter(|k| fp(&k.primary_key) == *fingerprint);
         let cert = matches.next().ok_or(EngineError::RecipientKeyNotAccepted)?;
@@ -906,17 +1012,18 @@ fn prepare(
             return Err(EngineError::InvalidOptions);
         }
         let meta = cert_metadata(cert, now)?;
-        if !meta.features().is_some_and(|f| f.seipd_v2()) {
-            return Err(EngineError::NoCommonAlgorithm);
-        }
-        let supports = |cipher| {
-            meta.preferred_symmetric_algs().contains(&cipher)
+        all_v2 &= meta.features().is_some_and(|f| f.seipd_v2());
+        let listed = |cipher| meta.preferred_symmetric_algs().contains(&cipher);
+        let gcm = |cipher| {
+            listed(cipher)
                 && meta
                     .preferred_aead_algs()
                     .contains(&(cipher, AeadAlgorithm::Gcm))
         };
-        aes256 &= supports(SymmetricKeyAlgorithm::AES256);
-        aes128 &= supports(SymmetricKeyAlgorithm::AES128);
+        gcm256 &= gcm(SymmetricKeyAlgorithm::AES256);
+        gcm128 &= gcm(SymmetricKeyAlgorithm::AES128);
+        aes256 &= listed(SymmetricKeyAlgorithm::AES256);
+        aes128 &= listed(SymmetricKeyAlgorithm::AES128);
         let explicit = options.encryption_keys.get(fingerprint).map(String::as_str);
         indices.push(select(cert, explicit, now, false)?);
         selected.push(cert.clone());
@@ -928,6 +1035,9 @@ fn prepare(
     {
         return Err(EngineError::InvalidOptions);
     }
+    // Any key without SEIPD v2 makes the whole message SEIPD v1, with no
+    // AEAD fallback inside it: one container for every recipient.
+    let (aes256, aes128) = if all_v2 { (gcm256, gcm128) } else { (aes256, aes128) };
     let cipher = if aes256 {
         SymmetricKeyAlgorithm::AES256
     } else if aes128 {
@@ -935,22 +1045,18 @@ fn prepare(
     } else {
         return Err(EngineError::NoCommonAlgorithm);
     };
-    Ok((selected, indices, cipher))
+    Ok((selected, indices, Container { cipher, seipd_v2: all_v2 }))
 }
-fn plan(
-    certs: &[SignedPublicKey],
-    indices: &[usize],
-    cipher: SymmetricKeyAlgorithm,
-) -> EncryptionPlan {
+fn plan(certs: &[SignedPublicKey], indices: &[usize], container: Container) -> EncryptionPlan {
     EncryptionPlan {
         policy_version: POLICY_VERSION,
-        cipher: if cipher == SymmetricKeyAlgorithm::AES256 {
+        cipher: if container.cipher == SymmetricKeyAlgorithm::AES256 {
             "aes256"
         } else {
             "aes128"
         },
-        aead: "gcm",
-        seipd_version: 2,
+        aead: if container.seipd_v2 { "gcm" } else { "none" },
+        seipd_version: if container.seipd_v2 { 2 } else { 1 },
         recipients: certs
             .iter()
             .zip(indices)
@@ -966,8 +1072,8 @@ pub fn plan_encryption(
     options: &EncryptionOptions,
     now: SystemTime,
 ) -> Result<EncryptionPlan, EngineError> {
-    let (certs, indices, cipher) = prepare(certs, options, now)?;
-    Ok(plan(&certs, &indices, cipher))
+    let (certs, indices, container) = prepare(certs, options, now)?;
+    Ok(plan(&certs, &indices, container))
 }
 pub fn encrypt(
     data: &[u8],
@@ -1008,34 +1114,41 @@ fn encrypt_inner(
     now: SystemTime,
 ) -> Result<(EncryptionPlan, Vec<u8>), EngineError> {
     check_payload(data)?;
-    let (certs, indices, cipher) = prepare(certs, options, now)?;
-    let plan = plan(&certs, &indices, cipher);
-    let mut builder = MessageBuilder::from_reader("", Cursor::new(data)).seipd_v2(
-        rng()?,
-        cipher,
-        AeadAlgorithm::Gcm,
-        ChunkSize::default(),
-    );
-    for (cert, index) in certs.iter().zip(indices) {
-        builder
-            .encrypt_to_key(rng()?, &cert.public_subkeys[index].key)
-            .map_err(|_| EngineError::Internal)?;
+    let (certs, indices, container) = prepare(certs, options, now)?;
+    let plan = plan(&certs, &indices, container);
+    // The SEIPD v1 and v2 builders are different types with the same steps.
+    // No compression: the builder compresses nothing unless asked.
+    macro_rules! seal {
+        ($builder:expr) => {{
+            let mut builder = $builder;
+            for (cert, index) in certs.iter().zip(&indices) {
+                builder
+                    .encrypt_to_key(rng()?, &cert.public_subkeys[*index].key)
+                    .map_err(|_| EngineError::Internal)?;
+            }
+            if let Some(key) = signer {
+                builder.sign_with_subpackets(
+                    key,
+                    Password::empty(),
+                    HashAlgorithm::Sha256,
+                    SubpacketConfig::UserDefined {
+                        hashed: subpackets(key, clock(now)?)?,
+                        unhashed: vec![],
+                    },
+                );
+            }
+            builder
+                .to_armored_string(rng()?, ArmorOptions::default())
+                .map_err(|_| EngineError::Internal)?
+        }};
     }
-    if let Some(key) = signer {
-        builder.sign_with_subpackets(
-            key,
-            Password::empty(),
-            HashAlgorithm::Sha256,
-            SubpacketConfig::UserDefined {
-                hashed: subpackets(key, clock(now)?)?,
-                unhashed: vec![],
-            },
-        );
+    let source = MessageBuilder::from_reader("", Cursor::new(data));
+    let message = if container.seipd_v2 {
+        seal!(source.seipd_v2(rng()?, container.cipher, AeadAlgorithm::Gcm, ChunkSize::default()))
+    } else {
+        seal!(source.seipd_v1(rng()?, container.cipher))
     }
-    let message = builder
-        .to_armored_string(rng()?, ArmorOptions::default())
-        .map_err(|_| EngineError::Internal)?
-        .into_bytes();
+    .into_bytes();
     // Include armor overhead in the bound so our existing receiver can read it.
     check_size(&message)?;
     Ok((plan, message))
@@ -1234,6 +1347,45 @@ mod tests {
         }
         assert_eq!(check_reprotection_input(KeyVersion::V5, key().primary_key.secret_params()),
             Err(EngineError::PolicyViolation));
+    }
+
+    /// RSA encrypts only as algorithm 1 or 2, on a v4 key, from 3072 bits.
+    #[test]
+    fn rsa_encryption_needs_a_v4_encrypt_capable_key_of_3072_bits() {
+        use pgp::composed::{KeyType, SecretKeyParamsBuilder};
+        use pgp::packet::{PubKeyInner, PublicSubkey};
+        let params = |bits| {
+            SecretKeyParamsBuilder::default()
+                .key_type(KeyType::Rsa(bits))
+                .can_certify(true)
+                .primary_user_id("RSA <rsa@example.org>".into())
+                .build()
+                .unwrap()
+                .generate(rand::thread_rng())
+                .unwrap()
+                .primary_key
+                .public_params()
+                .clone()
+        };
+        let (strong, weak) = (params(3072), params(2048));
+        let subkey = |version, algorithm, params: &PublicParams| {
+            PublicSubkey::from_inner(
+                PubKeyInner::new(version, algorithm, Timestamp::from_secs(1), None, params.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for (version, algorithm, params, accepted) in [
+            (KeyVersion::V4, PublicKeyAlgorithm::RSA, &strong, true),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSAEncrypt, &strong, true),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSASign, &strong, false),
+            (KeyVersion::V4, PublicKeyAlgorithm::RSA, &weak, false),
+            (KeyVersion::V6, PublicKeyAlgorithm::RSA, &strong, false),
+        ] {
+            let key = subkey(version, algorithm, params);
+            assert_eq!(allowed_encryption(&key), accepted, "{version:?} {algorithm:?}");
+            assert!(!allowed_signing(&key));
+        }
     }
 
     #[test]

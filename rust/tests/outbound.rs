@@ -61,6 +61,10 @@ fn bob() -> &'static GeneratedKeyMaterial {
     static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
     KEY.get_or_init(|| generated(Profile::NistCurves, "Bob <bob@example.org>"))
 }
+fn carol() -> &'static GeneratedKeyMaterial {
+    static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
+    KEY.get_or_init(|| generated(Profile::V4Compatible, "Carol <carol@example.org>"))
+}
 fn enc_options() -> EncryptionOptions {
     EncryptionOptions {
         schema_version: 1,
@@ -110,10 +114,18 @@ fn cfb_protected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
 }
 
 #[test]
-fn reprotection_preserves_keys_and_enables_signing_for_both_profiles() {
+fn reprotection_preserves_keys_and_enables_signing_for_every_profile() {
     use pgp::ser::Serialize;
     let new_pw: &[u8] = b"new-test-only-passphrase";
-    for generated in [alice(), bob()] {
+    // The signing component: a subkey for v6 profiles, the primary for v4.
+    let signing = |summary: &engine::KeySummary| {
+        if summary.version == 4 {
+            summary.signing_usability
+        } else {
+            summary.subkeys[0].signing_usability
+        }
+    };
+    for generated in [alice(), bob(), carol()] {
         for (source, old_pw) in [
             (unprotected(generated), b"".as_slice()),
             (cfb_protected(generated), PW),
@@ -121,15 +133,12 @@ fn reprotection_preserves_keys_and_enables_signing_for_both_profiles() {
             let public_bytes = source.to_public_key().to_bytes().unwrap();
             let input = source.to_armored_bytes(ArmorOptions::default()).unwrap();
             assert_eq!(
-                engine::inspect_keys(&input, now()).unwrap()[0].subkeys[0].signing_usability,
+                signing(&engine::inspect_keys(&input, now()).unwrap()[0]),
                 SigningUsability::NeedsReprotection
             );
             let result = reprotect_secret(&input, old_pw, new_pw, now()).unwrap();
             assert_eq!(result.keys[0].fingerprint, generated.key.fingerprint);
-            assert_eq!(
-                result.keys[0].subkeys[0].signing_usability,
-                SigningUsability::Usable
-            );
+            assert_eq!(signing(&result.keys[0]), SigningUsability::Usable);
             assert_eq!(
                 engine::import_secret(&result.armored, now()).unwrap().keys,
                 result.keys
@@ -288,11 +297,22 @@ fn reprotection_preserves_legacy_v4_and_revocation_and_keeps_the_protection_rule
 /// A v4 key shaped as GnuPG makes it, by rPGP: an EdDSALegacy (alg 22)
 /// [SC] primary and a Cv25519 encryption subkey, optionally followed by an
 /// alg-22 signing subkey. Unprotected, as GnuPG exports a key without a
-/// passphrase.
+/// passphrase. It advertises SEIPD v1 only and GnuPG's AES preferences.
 fn gnupg_shaped(signing_subkey: bool) -> SignedSecretKey {
     gnupg_shaped_with(true, signing_subkey)
 }
 fn gnupg_shaped_with(primary_signs: bool, signing_subkey: bool) -> SignedSecretKey {
+    gnupg_key(
+        primary_signs,
+        signing_subkey,
+        &[SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES192, SymmetricKeyAlgorithm::AES128],
+    )
+}
+fn gnupg_key(
+    primary_signs: bool,
+    signing_subkey: bool,
+    ciphers: &[SymmetricKeyAlgorithm],
+) -> SignedSecretKey {
     use pgp::{
         composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
         crypto::ecc_curve::ECCCurve,
@@ -316,6 +336,7 @@ fn gnupg_shaped_with(primary_signs: bool, signing_subkey: bool) -> SignedSecretK
         .can_certify(true)
         .can_sign(primary_signs)
         .primary_user_id("GnuPG <gnupg@example.org>".into())
+        .preferred_symmetric_algorithms(ciphers.iter().copied().collect())
         .subkeys(subkeys)
         .build()
         .unwrap()
@@ -355,7 +376,7 @@ fn gnupg_shaped_v4_keys_sign_after_reprotection() {
         assert_eq!(summary.validity, Validity::Valid, "{case}");
         assert!(summary.can_sign_outbound, "{case}");
         assert_eq!(summary.signing_usability, SigningUsability::NeedsReprotection, "{case}");
-        assert!(!summary.subkeys[0].can_encrypt_outbound, "{case}");
+        assert!(summary.subkeys[0].can_encrypt_outbound, "{case}");
         assert!(!summary.subkeys[0].can_sign_outbound, "{case}");
         assert_eq!(summary.subkeys[0].signing_usability, SigningUsability::NotEligible, "{case}");
         if signing_subkey {
@@ -406,7 +427,8 @@ fn gnupg_shaped_v4_keys_sign_after_reprotection() {
             }
         }
 
-        // Encryption is unchanged: no SEIPD v2, no X25519/P-256 subkey.
+        // A GnuPG-shaped key is a recipient (DEC-234): SEIPD v1 with an MDC
+        // for every recipient, its Cv25519 subkey, AES-256.
         let to_self = EncryptionOptions {
             schema_version: 1,
             recipient_fingerprints: vec![primary.clone()],
@@ -419,31 +441,43 @@ fn gnupg_shaped_v4_keys_sign_after_reprotection() {
             sender_fingerprint: primary.clone(),
             encryption_keys: Default::default(),
         };
-        let certs = [public.as_slice(), bob().public_key.as_slice()].concat();
-        for options in [&to_self, &to_bob] {
-            let refused = encrypt(b"data", &certs, options, now()).err();
-            assert!(
-                matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
-                "{case}: {refused:?}"
-            );
-            let refused = sign_encrypt(b"data", &certs, options, &result.armored, PW,
-                &SigningOptions::default(), now()).err();
-            assert!(
-                matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
-                "{case}: {refused:?}"
-            );
-        }
         let bob_to_gnupg = EncryptionOptions {
             schema_version: 1,
             recipient_fingerprints: vec![primary.clone()],
             sender_fingerprint: bob().key.fingerprint.clone(),
             encryption_keys: Default::default(),
         };
-        let refused = encrypt(b"data", &certs, &bob_to_gnupg, now()).err();
-        assert!(
-            matches!(refused, Some(EngineError::NoCommonAlgorithm | EngineError::NoEncryptionKey)),
-            "{case}: {refused:?}"
-        );
+        let certs = [public.as_slice(), bob().public_key.as_slice()].concat();
+        let encryption_subkey = hex_fingerprint(&cert.public_subkeys[0].key);
+        for (options, signed) in [(&to_self, false), (&to_self, true), (&to_bob, false), (&to_bob, true),
+            (&bob_to_gnupg, false)]
+        {
+            let (plan, encrypted) = if signed {
+                sign_encrypt(b"data", &certs, options, &result.armored, PW, &SigningOptions::default(), now())
+            } else {
+                encrypt(b"data", &certs, options, now())
+            }
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"), "{case}");
+            assert_eq!(plan_encryption(&certs, options, now()).unwrap(), plan, "{case}");
+            let gnupg = plan.recipients.iter().find(|r| r.fingerprint == primary).unwrap();
+            assert_eq!(gnupg.encryption_key_fingerprint, encryption_subkey, "{case}");
+            let mut readers = vec![result.armored.as_slice()];
+            if options.recipient_fingerprints[0] == bob().key.fingerprint
+                || options.sender_fingerprint == bob().key.fingerprint
+            {
+                readers.push(bob().secret_key.as_slice());
+            }
+            for secret in readers {
+                let decoded = engine::decrypt(&encrypted, secret, PW, &certs, now()).unwrap();
+                assert_eq!(decoded.plaintext.as_slice(), b"data", "{case}");
+                if signed {
+                    assert!(matches!(decoded.signatures.as_slice(), [SignatureResult::Good { .. }]), "{case}");
+                } else {
+                    assert!(decoded.signatures.is_empty(), "{case}");
+                }
+            }
+        }
     }
 }
 
@@ -551,6 +585,180 @@ fn a_legacy_primary_with_a_native_x25519_subkey_is_an_encryption_recipient() {
     assert_eq!(plan.seipd_version, 2);
     let selected = plan.recipients.iter().find(|r| r.fingerprint == primary).unwrap();
     assert_eq!(selected.encryption_key_fingerprint, hex_fingerprint(&key.secret_subkeys[0].key));
+}
+
+/// Every public-key ESK of an armored message, as (is v3, key ID).
+fn pkesks(armored: &[u8]) -> Vec<bool> {
+    use pgp::{composed::Esk, packet::PublicKeyEncryptedSessionKey};
+    let Message::Encrypted { esk, .. } = Message::from_armor(armored).unwrap().0 else {
+        panic!("not an encrypted message")
+    };
+    esk.iter()
+        .map(|e| match e {
+            Esk::PublicKeyEncryptedSessionKey(p) => matches!(p, PublicKeyEncryptedSessionKey::V3 { .. }),
+            Esk::SymKeyEncryptedSessionKey(_) => panic!("unexpected SKESK"),
+        })
+        .collect()
+}
+fn to(recipients: &[&GeneratedKeyMaterial], sender: &GeneratedKeyMaterial) -> EncryptionOptions {
+    EncryptionOptions {
+        schema_version: 1,
+        recipient_fingerprints: recipients.iter().map(|k| k.key.fingerprint.clone()).collect(),
+        sender_fingerprint: sender.key.fingerprint.clone(),
+        encryption_keys: Default::default(),
+    }
+}
+
+/// SEIPD v1 uses the strongest cipher every key lists, AES-256 then
+/// AES-128; nothing else, and no AEAD.
+#[test]
+fn a_v4_recipient_gets_the_strongest_cipher_every_key_lists() {
+    for (ciphers, expected) in [
+        (vec![SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES128], Ok("aes256")),
+        (vec![SymmetricKeyAlgorithm::AES192, SymmetricKeyAlgorithm::AES128], Ok("aes128")),
+        (vec![SymmetricKeyAlgorithm::AES128], Ok("aes128")),
+        (vec![SymmetricKeyAlgorithm::AES192], Err(EngineError::NoCommonAlgorithm)),
+        (vec![SymmetricKeyAlgorithm::AES256], Ok("aes256")),
+        (vec![], Err(EngineError::NoCommonAlgorithm)),
+    ] {
+        let key = gnupg_key(true, false, &ciphers);
+        let primary = hex_fingerprint(&key.primary_key);
+        let certs = [
+            key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap(),
+            bob().public_key.clone(),
+        ]
+        .concat();
+        let options = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![primary],
+            sender_fingerprint: bob().key.fingerprint.clone(),
+            encryption_keys: Default::default(),
+        };
+        let planned = plan_encryption(&certs, &options, now());
+        assert_eq!(planned.as_ref().map(|p| p.cipher), expected.as_ref().copied(), "{ciphers:?}");
+        if let Ok(plan) = planned {
+            assert_eq!((plan.seipd_version, plan.aead), (1, "none"));
+            let (_, encrypted) = encrypt(b"data", &certs, &options, now()).unwrap();
+            let secret = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+            assert_eq!(engine::decrypt(&encrypted, &secret, b"", &certs, now()).unwrap().plaintext.as_slice(), b"data");
+        } else {
+            assert_eq!(encrypt(b"data", &certs, &options, now()).map(|_| ()), Err(EngineError::NoCommonAlgorithm));
+        }
+    }
+}
+
+/// v4 and v6 recipients together: one SEIPD v1 message with v3 PKESKs
+/// for every key, the v6 X25519 and P-256 subkeys included. All-v6 stays
+/// SEIPD v2 with AES-256-GCM.
+#[test]
+fn mixed_v4_and_v6_recipients_share_one_seipd_v1_message() {
+    let everyone = [alice(), bob(), carol()];
+    let certs: Vec<u8> = everyone.iter().flat_map(|k| k.public_key.clone()).collect();
+    let data = b"Content-Type: text/plain\r\n\r\nto everyone\r\n";
+    for (sender, recipients) in [(alice(), [bob(), carol()]), (carol(), [alice(), bob()])] {
+        let options = to(&recipients, sender);
+        let (plan, encrypted) = encrypt(data, &certs, &options, now()).unwrap();
+        assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"));
+        assert_eq!(plan.recipients.len(), 3);
+        assert_eq!(pkesks(&encrypted), vec![true; 3]);
+        let (_, signed) = sign_encrypt(data, &certs, &options, &sender.secret_key, PW,
+            &SigningOptions::default(), now()).unwrap();
+        assert_eq!(pkesks(&signed), vec![true; 3]);
+        for key in everyone {
+            let decoded = engine::decrypt(&encrypted, &key.secret_key, PW, &certs, now()).unwrap();
+            assert_eq!(decoded.plaintext.as_slice(), data);
+            assert!(decoded.signatures.is_empty());
+            let decoded = engine::decrypt(&signed, &key.secret_key, PW, &certs, now()).unwrap();
+            assert_eq!(decoded.plaintext.as_slice(), data);
+            assert!(matches!(decoded.signatures.as_slice(), [SignatureResult::Good { .. }]));
+        }
+    }
+    let (plan, encrypted) = encrypt(data, &certs, &to(&[bob()], alice()), now()).unwrap();
+    assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (2, "gcm", "aes256"));
+    assert_eq!(pkesks(&encrypted), vec![false; 2]);
+}
+
+/// GnuPG's RSA layout: an RSA [SC] primary and an RSA encryption subkey.
+fn rsa_key(primary_bits: u32, subkey_bits: u32) -> SignedSecretKey {
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Rsa(primary_bits))
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("RSA <rsa@example.org>".into())
+        .preferred_symmetric_algorithms(
+            [SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES128].into_iter().collect(),
+        )
+        .subkeys(vec![SubkeyParamsBuilder::default()
+            .key_type(KeyType::Rsa(subkey_bits))
+            .can_encrypt(EncryptionCaps::All)
+            .build()
+            .unwrap()])
+        .build()
+        .unwrap()
+        .generate(rand::thread_rng())
+        .unwrap()
+}
+
+/// RSA recipients need a modulus of 3072 bits or more, primary key
+/// included; outbound policy never signs with RSA.
+#[test]
+fn rsa_recipients_need_3072_bits_and_never_sign() {
+    for (primary_bits, subkey_bits, expected) in [
+        (3072, 3072, Ok(())),
+        (4096, 3072, Ok(())),
+        (2048, 2048, Err(EngineError::PolicyViolation)),
+        (2048, 3072, Err(EngineError::PolicyViolation)),
+        (3072, 2048, Err(EngineError::NoEncryptionKey)),
+    ] {
+        let case = format!("RSA {primary_bits}/{subkey_bits}");
+        let key = rsa_key(primary_bits, subkey_bits);
+        let primary = hex_fingerprint(&key.primary_key);
+        let public = key.to_public_key().to_armored_bytes(ArmorOptions::default()).unwrap();
+        let certs = [public.as_slice(), bob().public_key.as_slice()].concat();
+        let options = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![primary.clone()],
+            sender_fingerprint: bob().key.fingerprint.clone(),
+            encryption_keys: Default::default(),
+        };
+        let planned = plan_encryption(&certs, &options, now());
+        assert_eq!(planned.as_ref().map(|_| ()).map_err(|e| *e), expected, "{case}");
+        let summary = &engine::import_public(&public, now()).unwrap().keys[0];
+        assert!(!summary.can_sign_outbound, "{case}");
+        assert_eq!(summary.subkeys[0].can_encrypt_outbound, expected.is_ok(), "{case}");
+        if expected.is_err() {
+            continue;
+        }
+        let plan = planned.unwrap();
+        assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"), "{case}");
+        let gnupg = plan.recipients.iter().find(|r| r.fingerprint == primary).unwrap();
+        assert_eq!(gnupg.encryption_key_fingerprint, hex_fingerprint(&key.secret_subkeys[0].key));
+        let (_, encrypted) = encrypt(b"data", &certs, &options, now()).unwrap();
+        let secret = key.to_armored_bytes(ArmorOptions::default()).unwrap();
+        assert_eq!(engine::decrypt(&encrypted, &secret, b"", &certs, now()).unwrap().plaintext.as_slice(), b"data");
+        // The [SC] RSA primary does not sign outbound, even re-protected.
+        let reprotected = reprotect_secret(&secret, b"", PW, now()).unwrap();
+        assert_eq!(reprotected.keys[0].signing_usability, SigningUsability::NotEligible);
+        for signing in [SigningOptions::default(), select_key(&primary)] {
+            assert_eq!(
+                sign_detached(b"data", &public, &reprotected.armored, PW, &signing, now()),
+                Err(EngineError::NoSigningKey),
+                "{case}"
+            );
+        }
+        let to_bob = EncryptionOptions {
+            schema_version: 1,
+            recipient_fingerprints: vec![bob().key.fingerprint.clone()],
+            sender_fingerprint: primary.clone(),
+            encryption_keys: Default::default(),
+        };
+        assert_eq!(
+            sign_encrypt(b"data", &certs, &to_bob, &reprotected.armored, PW, &SigningOptions::default(), now()).err(),
+            Some(EngineError::NoSigningKey),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -796,18 +1004,21 @@ fn metadata(cert: &mut SignedPublicKey, change: impl FnOnce(&mut pgp::packet::Si
 
 #[test]
 fn generated_profiles_have_valid_expiring_separate_protected_keys_and_revocation() {
-    for key in [alice(), bob()] {
+    for key in [alice(), bob(), carol()] {
         assert_eq!(key.key.created, 1_800_000_000);
-        assert_eq!(
-            key.key.expires,
-            Some(1_800_000_000 + u64::from(DEFAULT_EXPIRY_SECS))
-        );
+        let expiry = 1_800_000_000 + u64::from(DEFAULT_EXPIRY_SECS);
+        assert_eq!(key.key.expires, Some(expiry));
         assert_eq!(key.key.validity, Validity::Valid);
-        assert_eq!(key.key.fingerprint.len(), 64);
         let public = public(&key.public_key);
         public.verify_bindings().unwrap();
-        assert_eq!(public.public_subkeys.len(), 2);
-        assert!(!public.details.direct_signatures[0].key_flags().sign());
+        if key.profile == Profile::V4Compatible {
+            v4_compatible_layout(key, &public, expiry);
+        } else {
+            assert_eq!(key.key.version, 6);
+            assert_eq!(key.key.fingerprint.len(), 64);
+            assert_eq!(public.public_subkeys.len(), 2);
+            assert!(!public.details.direct_signatures[0].key_flags().sign());
+        }
         let secret = private(&key.secret_key);
         for params in std::iter::once(secret.primary_key.secret_params())
             .chain(secret.secret_subkeys.iter().map(|s| s.key.secret_params()))
@@ -832,16 +1043,70 @@ fn generated_profiles_have_valid_expiring_separate_protected_keys_and_revocation
         }
         let revoked = engine::inspect_keys(&key.revocation, now()).unwrap();
         assert_eq!(revoked[0].validity, Validity::Revoked);
+        let revocation = &SignedPublicKey::from_armor_single(key.revocation.as_slice()).unwrap().0.details.revocation_signatures;
+        assert_eq!(revocation.len(), 1);
+        assert_eq!(revocation[0].hash_alg(), Some(HashAlgorithm::Sha256));
         let expired = now() + Duration::from_secs(u64::from(DEFAULT_EXPIRY_SECS));
         assert_eq!(
             engine::inspect_keys(&key.public_key, expired).unwrap()[0].validity,
             Validity::Expired
         );
         assert!(engine::import_secret(&key.secret_key, now()).is_ok());
-        let cap = capabilities();
-        assert_eq!(cap["default_profile"], "modern");
-        assert_eq!(cap["aead"], "gcm");
     }
+    let cap = capabilities();
+    assert_eq!(cap["default_profile"], "modern");
+    assert_eq!(cap["profiles"], json!(["modern", "nist_curves", "v4_compatible"]));
+    assert_eq!(cap["aead"], "gcm");
+    assert_eq!((&cap["key_version"], &cap["seipd_version"]), (&json!(6), &json!(2)));
+    assert_eq!(cap["key_versions"], json!([6, 4]));
+    assert_eq!(cap["seipd_versions"], json!([2, 1]));
+    assert_eq!(cap["v4_encryption"], true);
+    assert_eq!(cap["rsa_min_bits"], 3072);
+    assert_eq!(cap["policy_version"], 1);
+}
+
+/// The `v4_compatible` layout: GnuPG's v4 Ed25519 [SC] primary and one
+/// Cv25519 encryption subkey (KDF SHA-256, AES-128), SEIPD v1 only, no AEAD
+/// preferences, SHA-256 self-signatures that expire with the key.
+fn v4_compatible_layout(key: &GeneratedKeyMaterial, public: &SignedPublicKey, expiry: u64) {
+    use pgp::types::{EcdhPublicParams, PublicParams};
+    let summary = &key.key;
+    assert_eq!((summary.version, summary.algorithm.as_str()), (4, "EdDSALegacy"));
+    assert_eq!(summary.fingerprint.len(), 40);
+    assert!(summary.can_sign_outbound);
+    assert_eq!(summary.signing_usability, SigningUsability::Usable);
+    assert_eq!(summary.subkeys.len(), 1);
+    let sub = &summary.subkeys[0];
+    assert_eq!((sub.version, sub.algorithm.as_str()), (4, "ECDH"));
+    assert!(sub.can_encrypt_outbound && !sub.can_sign_outbound);
+    assert_eq!(sub.expires, Some(expiry));
+    assert!(matches!(
+        public.public_subkeys[0].key.public_params(),
+        PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
+            hash: HashAlgorithm::Sha256,
+            alg_sym: SymmetricKeyAlgorithm::AES128,
+            ..
+        })
+    ));
+    assert!(public.details.direct_signatures.is_empty());
+    let certifications = &public.details.users[0].signatures;
+    assert_eq!(certifications.len(), 1);
+    let sig = &certifications[0];
+    assert_eq!(sig.hash_alg(), Some(HashAlgorithm::Sha256));
+    assert!(sig.key_flags().certify() && sig.key_flags().sign());
+    assert_eq!(sig.features().map(Vec::<u8>::from), Some(vec![0x01]));
+    assert!(sig.preferred_aead_algs().is_empty());
+    assert_eq!(
+        sig.preferred_symmetric_algs(),
+        &[SymmetricKeyAlgorithm::AES256, SymmetricKeyAlgorithm::AES128]
+    );
+    assert_eq!(
+        sig.preferred_hash_algs(),
+        &[HashAlgorithm::Sha256, HashAlgorithm::Sha384, HashAlgorithm::Sha512]
+    );
+    let binding = &public.public_subkeys[0].signatures;
+    assert_eq!(binding.len(), 1);
+    assert_eq!(binding[0].hash_alg(), Some(HashAlgorithm::Sha256));
 }
 
 #[test]
@@ -1069,6 +1334,23 @@ fn negotiation_requires_authenticated_common_gcm_and_no_legacy_fallback() {
         plan_encryption(&certs, &enc_options(), now()),
         Err(EngineError::NoCommonAlgorithm)
     );
+    // A v6 key without SEIPD v2 is read as one without it: SEIPD v1 for
+    // everyone, AES-256 (DEC-234: any key without the feature).
+    let mut no_v2 = public(&bob().public_key);
+    metadata(&mut no_v2, |config| {
+        for p in &mut config.hashed_subpackets {
+            if let SubpacketData::Features(ref mut f) = p.data {
+                *f = pgp::packet::Features::from(&[0x01u8][..]);
+            }
+        }
+    });
+    let certs = [
+        alice().public_key.as_slice(),
+        no_v2.to_armored_bytes(ArmorOptions::default()).unwrap().as_slice(),
+    ]
+    .concat();
+    let plan = plan_encryption(&certs, &enc_options(), now()).unwrap();
+    assert_eq!((plan.seipd_version, plan.aead, plan.cipher), (1, "none", "aes256"));
     let mut tampered = public(&bob().public_key);
     let mut config = tampered.details.direct_signatures[0]
         .config()
