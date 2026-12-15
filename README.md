@@ -93,9 +93,12 @@ rPGP leaves to the application.
 **Decryption**
 - Legacy SED (no integrity check) is refused before decrypting:
   `not_integrity_protected`.
-- A secret key under S2K usage 255 (malleable CFB) or legacy CFB, protections
-  without integrity, is never unlocked: if the message is only for such keys,
-  `policy_violation`, whatever the passphrase. Other keys still decrypt.
+- A secret key whose component the message is for is under S2K usage 255
+  (malleable CFB) or legacy CFB, protections without integrity, is never
+  unlocked: if the message is only for such keys, `policy_violation`,
+  whatever the passphrase. Other keys still decrypt. GnuPG's gnu-dummy stub
+  for an offline primary key (`--export-secret-subkeys`) is no protection
+  and does not count.
 - A failed MDC (SEIPD v1, checked before any plaintext is released) or AEAD
   tag (SEIPD v2, GnuPG OCB) is `not_integrity_protected` too.
 - GnuPG's OCB Encrypted Data packet (type 20, LibrePGP), which GnuPG 2.4

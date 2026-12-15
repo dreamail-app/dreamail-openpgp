@@ -228,10 +228,14 @@ without running its KDF. The component limit bounds the number of derivations.
 Up to 0.21.1, rPGP parsed usage 255 as usage 254, and such keys then failed
 to unlock on the SHA-1 checksum. Since 0.22 rPGP tells the two apart, and
 usage 255 is refused here before any unlock (`policy_violation`).
-Decryption refuses the same keys: rPGP since 0.22 can unlock usage-255 and
-legacy-CFB keys (they used to fail as a wrong passphrase), but the engine
-never hands them to it, and a message only for such keys is
-`policy_violation`. The user converts such a key elsewhere (GnuPG) first.
+Decryption refuses the same protections: rPGP since 0.22 can unlock
+usage-255 and legacy-CFB keys (they used to fail as a wrong passphrase), but
+the engine never hands rPGP a key whose component the message is for is so
+protected, and a message only for such keys is `policy_violation`. The user
+re-protects such a key with GnuPG first (re-protection here refuses it too:
+import it into GnuPG and export it again). A stub with
+a private S2K type, such as GnuPG's gnu-dummy for an offline primary key, is
+not protection and does not count.
 
 An unlock/integrity failure reports `bad_passphrase`; no weaker fallback is
 attempted. Plain secret parameters stay local and use rPGP's zeroizing types.

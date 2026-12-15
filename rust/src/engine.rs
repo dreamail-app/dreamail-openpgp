@@ -843,10 +843,12 @@ pub fn decrypt(
         Message::from_bytes(source)
     }
     .map_err(|e| content_error(&e, false))?;
-    let addressed = recipients(&parsed, &secrets)?;
+    let (addressed, excluded) = recipients(&parsed, &secrets)?;
 
-    // Keys under malleable or legacy CFB never reach rPGP's unlock.
-    let usable: Vec<SignedSecretKey> = secrets.iter().filter(|k| !weak_protection(k)).cloned().collect();
+    // A key whose addressed component is under malleable or legacy CFB never
+    // reaches rPGP's unlock.
+    let usable: Vec<SignedSecretKey> = secrets.iter().zip(&excluded)
+        .filter(|(_, out)| !**out).map(|(k, _)| k.clone()).collect();
     let password = Password::from(passphrase);
     let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
@@ -1036,16 +1038,22 @@ impl Read for Budget<'_> {
     }
 }
 
-/// A secret key with any component under S2K usage 255 (malleable CFB, a
-/// two-octet checksum and no integrity) or legacy CFB (no S2K, no
-/// integrity). rPGP unlocks both since 0.22; decryption refuses them, as
-/// signing and re-protection do, so a tampered key file is never used.
-fn weak_protection(key: &SignedSecretKey) -> bool {
-    std::iter::once(key.primary_key.secret_params())
-        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()))
-        .any(|params| matches!(params, pgp::types::SecretParams::Encrypted(e)
-            if matches!(e.string_to_key_params(),
-                        pgp::types::S2kParams::MalleableCfb { .. } | pgp::types::S2kParams::LegacyCfb { .. })))
+/// A secret component under S2K usage 255 (malleable CFB, a two-octet
+/// checksum and no integrity) or legacy CFB (no S2K, no integrity). rPGP
+/// unlocks both since 0.22; decryption refuses them, as signing and
+/// re-protection do, so a tampered key file is never used. A private S2K
+/// type is not protection but a stub with no secret (GnuPG's gnu-dummy for
+/// an offline primary key, written as usage 255, or divert-to-card): rPGP
+/// cannot unlock it, and `--export-secret-subkeys` keys must still decrypt
+/// with their subkeys.
+fn weak_protection(params: &pgp::types::SecretParams) -> bool {
+    use pgp::types::{S2kParams, SecretParams, StringToKey};
+    let SecretParams::Encrypted(e) = params else { return false };
+    match e.string_to_key_params() {
+        S2kParams::MalleableCfb { s2k, .. } => !matches!(s2k, StringToKey::Private { .. }),
+        S2kParams::LegacyCfb { .. } => true,
+        _ => false,
+    }
 }
 
 fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
@@ -1079,7 +1087,12 @@ fn decryption_options() -> DecryptionOptions {
 /// passphrase-protected. Refuses legacy SED (no integrity protection),
 /// too many session-key packets, and recipients we would only reach through
 /// an X448 key.
-fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Recipients, EngineError> {
+/// Also which of `secrets` to leave out of the key ring: those with an
+/// addressed component under weak protection (`weak_protection`). Such a
+/// key's other addressed components count as weak too, so a key is never
+/// addressed yet missing from the ring.
+fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
+              -> Result<(Recipients, Vec<bool>), EngineError> {
     let Message::Encrypted { esk, edata, .. } = message else { return Err(EngineError::Malformed) };
     if matches!(edata, Edata::SymEncryptedData { .. }) {
         return Err(EngineError::NotIntegrityProtected);
@@ -1089,23 +1102,33 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Reci
     }
     let mut found = Recipients { addressed: false, locked: false, refused: false, weak: false,
                                  gnupg_aead: matches!(edata, Edata::GnupgAeadData { .. }) };
-    for pkesk in esk.iter().filter_map(|e| match e {
+    let pkesks: Vec<_> = esk.iter().filter_map(|e| match e {
         Esk::PublicKeyEncryptedSessionKey(p) => Some(p),
         Esk::SymKeyEncryptedSessionKey(_) => None,
-    }) {
-        for key in secrets {
-            let weak = weak_protection(key);
+    }).collect();
+    let mut excluded = Vec::with_capacity(secrets.len());
+    for key in secrets {
+        // (refused algorithm, weak protection, locked) of each addressed component.
+        let mut matched = Vec::new();
+        for pkesk in &pkesks {
             if pkesk.match_identity(&key.primary_key) {
-                found.note(refused_algorithm(key.primary_key.algorithm()), weak,
-                           key.primary_key.secret_params().is_encrypted());
+                let params = key.primary_key.secret_params();
+                matched.push((refused_algorithm(key.primary_key.algorithm()),
+                              weak_protection(params), params.is_encrypted()));
             }
             for sub in &key.secret_subkeys {
                 if pkesk.match_identity(&sub.key) {
-                    found.note(refused_algorithm(sub.key.algorithm()), weak,
-                               sub.key.secret_params().is_encrypted());
+                    let params = sub.key.secret_params();
+                    matched.push((refused_algorithm(sub.key.algorithm()),
+                                  weak_protection(params), params.is_encrypted()));
                 }
             }
         }
+        let weak = matched.iter().any(|&(refused, weak, _)| weak && !refused);
+        for (refused, _, locked) in matched {
+            found.note(refused, weak, locked);
+        }
+        excluded.push(weak);
     }
     if !found.addressed {
         if found.refused {
@@ -1115,7 +1138,7 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Reci
             return Err(EngineError::PolicyViolation);
         }
     }
-    Ok(found)
+    Ok((found, excluded))
 }
 
 #[derive(Clone, Copy)]
