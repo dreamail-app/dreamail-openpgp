@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(gh api -X POST repos/dreamail-app/dreamail-openpgp/actions/workflows/release.yml/dispatches -f ref=main)",
+      "Bash(gh api -X PATCH repos/dreamail-app/dreamail-openpgp/pulls/*)",
+      "Bash(git push origin --delete deps/*)"
+    ]
+  }
+}
