@@ -229,10 +229,7 @@ scripts/build-xcframework.sh                                        # macOS: bui
 The GnuPG interoperability tests need a Unix system and GnuPG 2.4.x on
 `PATH` (CI uses the one on the Ubuntu 24.04 runner image). They run it in
 throwaway homes under `/tmp`, with keys generated at run time. Without it
-they fail; they are never skipped. In tests rPGP is built without overflow
-checks, as in release, so that they exercise the shipped arithmetic (up to
-0.21.1, rPGP underflowed on an unknown AEAD octet in a SEIPD v2 header;
-since 0.22 it refuses the octet first).
+they fail; they are never skipped.
 
 `make check` runs the same checks; `make licences` regenerates the licence file.
 

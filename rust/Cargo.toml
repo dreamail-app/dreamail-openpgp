@@ -43,11 +43,3 @@ smallvec = "1.10.0"
 # takes seconds, not minutes. Release builds are unaffected.
 [profile.dev.package."*"]
 opt-level = 2
-
-# rPGP with release arithmetic in tests, so that they check what ships.
-# Up to 0.21.1, rPGP computed `nonce_size() - 8` for a SEIPD v2 header's
-# AEAD octet before checking it, so an unknown value underflowed (a panic
-# with overflow checks). Since 0.22 it refuses the octet first, as an AEAD
-# "unsupported algorithm" error; the tests still cover that path.
-[profile.dev.package.pgp]
-overflow-checks = false
