@@ -216,19 +216,26 @@ Before any unlock, every secret component is checked. Input supports v4/v6
 unprotected secrets, integrity-protected CFB (S2K usage 254) with known rPGP
 ciphers and simple/salted/iterated S2K, and AES EAX/OCB/GCM AEAD (usage 253)
 with iterated S2K or Argon2id. For v6, only AES and non-weak hashes are accepted,
-and simple S2K is refused. Unknown/private S2K types, legacy CFB parameters and
-invalid IV/nonce sizes are refused. Parsed out-of-policy parameters return
+and simple S2K is refused. Unknown/private S2K types, legacy CFB parameters,
+malleable CFB (S2K usage 255, two-octet checksum) and invalid IV/nonce sizes
+are refused. Parsed out-of-policy parameters return
 `policy_violation`; malformed encodings may fail parsing first. Classic iteration
 counts are bounded by their one-byte encoding (at most 65,011,712 bytes per
 hash round). Input Argon2id is limited to 1–3 passes, 1–4 lanes, 8 KiB–64 MiB
 and at least 8 KiB per lane. Out-of-budget input returns `policy_violation`
 without running its KDF. The component limit bounds the number of derivations.
 
-rPGP 0.21.1 normalizes usage 255 to the same CFB representation as usage 254.
-Its unlock then requires a SHA-1 checksum; genuine usage-255 keys with only
-a two-octet checksum fail rather than being migrated. Distinguishing those
-usage markers correctly requires the upstream parser fix; this operation
-does not bypass rPGP's checksum validation.
+Up to 0.21.1, rPGP parsed usage 255 as usage 254, and such keys then failed
+to unlock on the SHA-1 checksum. Since 0.22 rPGP tells the two apart, and
+usage 255 is refused here before any unlock (`policy_violation`).
+Decryption refuses the same protections: rPGP since 0.22 can unlock
+usage-255 and legacy-CFB keys (they used to fail as a wrong passphrase), but
+the engine never hands rPGP a key whose component the message is for is so
+protected, and a message only for such keys is `policy_violation`. The user
+re-protects such a key with GnuPG first (re-protection here refuses it too:
+import it into GnuPG and export it again). A stub with
+a private S2K type, such as GnuPG's gnu-dummy for an offline primary key, is
+not protection and does not count.
 
 An unlock/integrity failure reports `bad_passphrase`; no weaker fallback is
 attempted. Plain secret parameters stay local and use rPGP's zeroizing types.

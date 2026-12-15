@@ -131,7 +131,7 @@ def young_or_new_crates(old: str, new: str) -> list[str]:
     for name in sorted(after):
         if name not in before:
             problems.append(f"`{name}` is a new crate")
-            continue
+        # A new crate's age is checked too, so the report shows both.
         for version in sorted(after[name] - before.get(name, set())):
             time.sleep(1)  # crates.io asks automated clients for one request a second
             info = crates_io(f"/{name}/{version}").get("version") or {}
@@ -359,7 +359,6 @@ def main(argv: list[str]) -> int:
         "- [ ] `rust/src/engine.rs` policy still holds (algorithms, hashes, validity, limits, "
         "error mapping: typed vs untyped errors, `enable_gnupg_aead`)",
         "- [ ] `cx448` still mandatory? Ed448/X448 refusal unchanged",
-        "- [ ] SEIPD v2 AEAD-octet underflow (`rust/Cargo.toml` comment, README) fixed or not",
         "- [ ] `rust/deny.toml` ignores still needed (rsa, crypto-bigint); README known limits",
         "- [ ] new crates: licence files, licences/README.md if supplied from upstream",
         "- [ ] SECURITY_STATUS at the new commit: audits unchanged",

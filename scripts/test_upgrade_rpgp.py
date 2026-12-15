@@ -67,10 +67,14 @@ class SupplyChainTests(unittest.TestCase):
         problems = self.check(old, new, {("pgp", "0.22.0"): 10, ("aes", "0.8.5"): 2})
         self.assertEqual(problems, [f"`aes` 0.8.5 is younger than {upgrade.COOLDOWN_DAYS} days"])
 
-    def test_new_crate_name_is_flagged_without_a_lookup(self):
+    def test_new_crate_name_is_flagged_and_its_age_checked(self):
         old = lock(("pgp", "0.21.1"))
         new = lock(("pgp", "0.22.0"), ("evil", "1.0.0"))
-        self.assertEqual(self.check(old, new, {("pgp", "0.22.0"): 10}), ["`evil` is a new crate"])
+        self.assertEqual(self.check(old, new, {("pgp", "0.22.0"): 10, ("evil", "1.0.0"): 10}),
+                         ["`evil` is a new crate"])
+        self.assertEqual(self.check(old, new, {("pgp", "0.22.0"): 10, ("evil", "1.0.0"): 1}),
+                         ["`evil` is a new crate",
+                          f"`evil` 1.0.0 is younger than {upgrade.COOLDOWN_DAYS} days"])
 
     def test_a_second_version_of_a_known_crate_is_checked(self):
         old = lock(("pgp", "0.21.1"), ("rand", "0.8.6"))

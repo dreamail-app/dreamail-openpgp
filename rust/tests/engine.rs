@@ -123,8 +123,8 @@ fn retimed(config: &SignatureConfig, created: Timestamp, extra: Vec<SubpacketDat
     c
 }
 
-fn days(n: u32) -> pgp::types::Duration {
-    pgp::types::Duration::from_secs(n * 86_400)
+fn days(n: u32) -> pgp::types::ExpirationDuration {
+    pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(n * 86_400).unwrap())
 }
 
 fn good_signer(result: &[SignatureResult]) -> bool {
@@ -533,6 +533,18 @@ fn encrypt(to: &SignedSecretKey, signer: Option<&SignedSecretKey>, v2: bool, pla
     encrypt_with(to, signer, v2, plaintext, None, true)
 }
 
+/// SEIPD v2 (AES-256, OCB) to the first subkey of each of `to`.
+fn encrypt_to(to: &[&SignedPublicKey], plaintext: &[u8]) -> Vec<u8> {
+    let mut rng = thread_rng();
+    let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
+        .seipd_v2(&mut rng, SymmetricKeyAlgorithm::AES256, pgp::crypto::aead::AeadAlgorithm::Ocb,
+                  pgp::crypto::aead::ChunkSize::default());
+    for key in to {
+        builder.encrypt_to_key(&mut rng, &key.public_subkeys[0]).unwrap();
+    }
+    builder.to_vec(&mut rng).unwrap()
+}
+
 fn encrypt_with(to: &SignedSecretKey, signer: Option<&SignedSecretKey>, v2: bool, plaintext: &[u8],
                 compression: Option<CompressionAlgorithm>, armored: bool) -> Vec<u8> {
     let mut rng = thread_rng();
@@ -623,6 +635,89 @@ fn decrypt_errors() {
     }
     let right = engine::decrypt(&msg, &secret_armor(&locked), b"correct horse", b"", now()).unwrap();
     assert_eq!(right.plaintext.as_slice(), b"secret");
+}
+
+/// Secret keys under S2K usage 255 (malleable CFB) or legacy CFB never
+/// unlock for decryption: `policy_violation`, whatever the passphrase, and
+/// they do not stop another key from decrypting. rPGP cannot make such
+/// keys, so a usage-254 key is relabelled; the refusal comes before unlock.
+#[test]
+fn malleable_and_legacy_cfb_keys_do_not_decrypt() {
+    use pgp::packet::{SecretKey, SecretSubkey};
+    use pgp::types::{EncryptedSecretParams, S2kParams, SecretParams, StringToKey};
+    let pw = Password::from("correct horse");
+    let mut bob = generate("Bob <bob@example.net>", None);
+    let cfb = S2kParams::Cfb {
+        sym_alg: SymmetricKeyAlgorithm::AES256,
+        s2k: StringToKey::IteratedAndSalted { hash_alg: HashAlgorithm::Sha256, salt: [1; 8], count: 96 },
+        iv: vec![2; 16].into(),
+    };
+    bob.primary_key.set_password_with_s2k(&pw, cfb.clone()).unwrap();
+    for sub in &mut bob.secret_subkeys {
+        sub.key.set_password_with_s2k(&pw, cfb.clone()).unwrap();
+    }
+    let msg = encrypt(&bob, None, true, b"secret");
+    let ok = engine::decrypt(&msg, &secret_armor(&bob), b"correct horse", b"", now()).unwrap();
+    assert_eq!(ok.plaintext.as_slice(), b"secret", "usage 254 decrypts");
+
+    let relabel = |params: &SecretParams, malleable: bool| {
+        let SecretParams::Encrypted(e) = params else { panic!("protected") };
+        let S2kParams::Cfb { sym_alg, s2k, iv } = e.string_to_key_params().clone() else { panic!("CFB") };
+        let weak = if malleable { S2kParams::MalleableCfb { sym_alg, s2k, iv } }
+                   else { S2kParams::LegacyCfb { sym_alg, iv } };
+        SecretParams::Encrypted(EncryptedSecretParams::new(e.data().to_vec().into(), weak))
+    };
+    let eve = generate("Eve <eve@example.net>", None);
+    let to_eve = encrypt(&eve, None, true, b"for eve");
+    let carol = generate("Carol <carol@example.net>", Some("carol"));
+    for malleable in [true, false] {
+        let mut key = bob.clone();
+        key.primary_key = SecretKey::new(key.primary_key.public_key().clone(),
+                                         relabel(key.primary_key.secret_params(), malleable)).unwrap();
+        for sub in &mut key.secret_subkeys {
+            sub.key = SecretSubkey::new(sub.key.public_key().clone(),
+                                        relabel(sub.key.secret_params(), malleable)).unwrap();
+        }
+        let armored = secret_armor(&key);
+        for pw in [&b"correct horse"[..], b"wrong", b""] {
+            assert_eq!(engine::decrypt(&msg, &armored, pw, b"", now()).map(|_| ()),
+                       Err(EngineError::PolicyViolation), "malleable={malleable}");
+        }
+        let both = [armored.clone(), secret_armor(&eve)].concat();
+        let ok = engine::decrypt(&to_eve, &both, b"", b"", now()).unwrap();
+        assert_eq!(ok.plaintext.as_slice(), b"for eve", "malleable={malleable}");
+
+        // One message for the weak key and a locked good one: the good one
+        // decrypts, and a wrong passphrase reads as such, not as a refusal.
+        let to_both = encrypt_to(&[&key.to_public_key(), &carol.to_public_key()], b"for both");
+        let keys = [armored.clone(), secret_armor(&carol)].concat();
+        let ok = engine::decrypt(&to_both, &keys, b"carol", b"", now()).unwrap();
+        assert_eq!(ok.plaintext.as_slice(), b"for both", "malleable={malleable}");
+        assert_eq!(engine::decrypt(&to_both, &keys, b"wrong", b"", now()).map(|_| ()),
+                   Err(EngineError::PassphraseRequired), "malleable={malleable}");
+
+        // Only a component the message is for counts: a weak primary (not an
+        // encryption key) does not stop a good encryption subkey.
+        let mut mixed = bob.clone();
+        mixed.primary_key = SecretKey::new(mixed.primary_key.public_key().clone(),
+                                           relabel(mixed.primary_key.secret_params(), malleable)).unwrap();
+        let ok = engine::decrypt(&msg, &secret_armor(&mixed), b"correct horse", b"", now()).unwrap();
+        assert_eq!(ok.plaintext.as_slice(), b"secret", "malleable={malleable}");
+    }
+}
+
+/// A key exported with `gpg --export-secret-subkeys` (the primary kept
+/// offline) carries a gnu-dummy stub, written as S2K usage 255 with a private
+/// S2K type: it is no protection and must not stop the subkey decrypting.
+#[test]
+fn gnupg_subkeys_only_export_decrypts() {
+    let gpg = Gpg::new();
+    gpg.generate("Bob <bob@example.net>");
+    let subkeys_only = gpg.run(&["--armor", "--export-secret-subkeys", "bob@example.net"], b"");
+    let text = b"to the laptop\n";
+    let msg = gpg.encrypt("bob@example.net", &[], text);
+    let out = engine::decrypt(&msg, &subkeys_only, b"", b"", now()).unwrap();
+    assert_eq!(out.plaintext.as_slice(), text);
 }
 
 /// A modified MDC (SEIPD v1) or AEAD tag (v2): an integrity failure, no plaintext.
@@ -1397,7 +1492,7 @@ fn encrypted_to(to: &SignedSecretKey, inner: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &key[..].into(),
                                                       SymmetricKeyAlgorithm::AES256,
-                                                      &public.public_subkeys[0].key)
+                                                      &public.public_subkeys[0].key, false)
         .unwrap()
         .to_writer_with_header(&mut out)
         .unwrap();
@@ -1493,7 +1588,7 @@ fn seipd_v2_to(to: &SignedSecretKey, inner: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let public = to.to_public_key();
     let mut esk = Vec::new();
-    PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key)
+    PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key, false)
         .unwrap()
         .to_writer_with_header(&mut esk)
         .unwrap();

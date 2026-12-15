@@ -489,9 +489,8 @@ impl<'a> Cert<'a> {
         });
         let newest = grants.clone().map(created).max()?;
         grants.filter(|s| created(s) == newest)
-            .filter_map(|s| s.key_expiration_time())
-            .filter(|d| d.as_secs() != 0)
-            .map(|d| secs(self.cert.primary_key.created_at()) + u64::from(d.as_secs()))
+            .filter_map(|s| s.key_expiration_time().and_then(|d| d.as_secs()))
+            .map(|d| secs(self.cert.primary_key.created_at()) + u64::from(d))
             .min()
     }
 
@@ -598,8 +597,8 @@ impl<'a> Cert<'a> {
             }
             let expired = binding
                 .key_expiration_time()
-                .map(|d| u64::from(d.as_secs()))
-                .filter(|d| *d != 0)
+                .and_then(|d| d.as_secs())
+                .map(u64::from)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
             let usable = !revoked && !expired
                 && in_force(binding, now, CLOCK_SKEW_SECS);
@@ -618,8 +617,9 @@ fn in_force(sig: &Signature, now: SystemTime, skew: u64) -> bool {
         && made <= now_s + skew
         && !sig
             .signature_expiration_time()
-            .map(|d| u64::from(d.as_secs()))
-            .is_some_and(|d| d != 0 && now_s >= made + d)
+            .and_then(|d| d.as_secs())
+            .map(u64::from)
+            .is_some_and(|d| now_s >= made + d)
 }
 
 // MARK: - Signatures
@@ -699,8 +699,8 @@ fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: Syste
     }
     let signature_expired = sig
         .signature_expiration_time()
-        .map(|d| u64::from(d.as_secs()))
-        .filter(|d| *d != 0)
+        .and_then(|d| d.as_secs())
+        .map(u64::from)
         .is_some_and(|d| now_s >= made + d);
     let summary = cert.summary(None, now);
     match summary.validity {
@@ -843,10 +843,14 @@ pub fn decrypt(
         Message::from_bytes(source)
     }
     .map_err(|e| content_error(&e, false))?;
-    let addressed = recipients(&parsed, &secrets)?;
+    let (addressed, excluded) = recipients(&parsed, &secrets)?;
 
+    // A key whose addressed component is under malleable or legacy CFB never
+    // reaches rPGP's unlock.
+    let usable: Vec<SignedSecretKey> = secrets.iter().zip(&excluded)
+        .filter(|(_, out)| !**out).map(|(k, _)| k.clone()).collect();
     let password = Password::from(passphrase);
-    let ring = decryption_ring(&secrets, &password);
+    let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
@@ -865,7 +869,7 @@ pub fn decrypt(
     };
     decrypted = unpack(decrypted, &state, 4).map_err(|e| layer_error(&e))?;
     // Before any plaintext is hashed: rPGP hashes it once per signature.
-    if signature_count(&decrypted) > MAX_SIGNATURES {
+    if signature_count(&decrypted).map_err(|_| EngineError::Internal)? > MAX_SIGNATURES {
         return Err(EngineError::Malformed);
     }
     let mut plaintext = Zeroizing::new(Vec::new());
@@ -883,8 +887,11 @@ pub fn decrypt(
 
     let mut signatures = Vec::new();
     if let Message::Signed { reader, .. } = &decrypted {
-        for index in 0..reader.num_signatures() {
-            let Some(sig) = reader.signature(index).cloned() else { continue };
+        // The plaintext was read to its end: an errored reader cannot get here.
+        for index in 0..reader.num_signatures().map_err(|_| EngineError::Internal)? {
+            let Some(sig) = reader.signature(index).map_err(|_| EngineError::Internal)?.cloned() else {
+                continue;
+            };
             signatures.push(check_signature(&sig, &certs, now, |key| {
                 decrypted.verify_nested_explicit(index, key.as_dyn()).is_ok()
             }));
@@ -894,10 +901,10 @@ pub fn decrypt(
 }
 
 /// Signature and one-pass signature packets in all signed layers.
-fn signature_count(message: &Message<'_>) -> usize {
+fn signature_count(message: &Message<'_>) -> std::io::Result<usize> {
     match message {
-        Message::Signed { reader, .. } => reader.num_signatures() + signature_count(reader.get_ref()),
-        _ => 0,
+        Message::Signed { reader, .. } => Ok(reader.num_signatures()? + signature_count(reader.get_ref()?)?),
+        _ => Ok(0),
     }
 }
 
@@ -927,8 +934,8 @@ fn unpack<'a>(message: Message<'a>, state: &Arc<LayerState>, depth: u8) -> pgp::
         // Signed layers sit between compressed ones, so only those count
         // towards `depth`.
         Message::Signed { mut reader, is_nested } => {
-            let inner = std::mem::replace(reader.get_mut(), placeholder()?);
-            *reader.get_mut() = unpack(inner, state, depth)?;
+            let inner = std::mem::replace(reader.get_mut()?, placeholder()?);
+            *reader.get_mut()? = unpack(inner, state, depth)?;
             Ok(Message::Signed { reader, is_nested })
         }
         other => Ok(other),
@@ -978,13 +985,13 @@ impl Budget<'_> {
     }
 
     fn drain_enclosing(&mut self) -> std::io::Result<()> {
-        let body = self.inner.get_mut();
+        let body = self.inner.get_mut()?;
         std::io::copy(body, &mut std::io::sink())?;
-        let enclosing = body.get_mut();
+        let enclosing = body.get_mut()?;
         only_padding(&mut *enclosing)?;
         // Directly inside the encrypted packet: also what follows that packet.
         if let MessageReader::Edata(edata) = enclosing {
-            only_padding(edata.get_mut().get_mut())?;
+            only_padding(edata.get_mut()?.get_mut()?)?;
         }
         Ok(())
     }
@@ -1031,6 +1038,24 @@ impl Read for Budget<'_> {
     }
 }
 
+/// A secret component under S2K usage 255 (malleable CFB, a two-octet
+/// checksum and no integrity) or legacy CFB (no S2K, no integrity). rPGP
+/// unlocks both since 0.22; decryption refuses them, as signing and
+/// re-protection do, so a tampered key file is never used. A private S2K
+/// type is not protection but a stub with no secret (GnuPG's gnu-dummy for
+/// an offline primary key, written as usage 255, or divert-to-card): rPGP
+/// cannot unlock it, and `--export-secret-subkeys` keys must still decrypt
+/// with their subkeys.
+fn weak_protection(params: &pgp::types::SecretParams) -> bool {
+    use pgp::types::{S2kParams, SecretParams, StringToKey};
+    let SecretParams::Encrypted(e) = params else { return false };
+    match e.string_to_key_params() {
+        S2kParams::MalleableCfb { s2k, .. } => !matches!(s2k, StringToKey::Private { .. }),
+        S2kParams::LegacyCfb { .. } => true,
+        _ => false,
+    }
+}
+
 fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
     TheRing {
         secret_keys: secrets.iter().collect(),
@@ -1062,7 +1087,12 @@ fn decryption_options() -> DecryptionOptions {
 /// passphrase-protected. Refuses legacy SED (no integrity protection),
 /// too many session-key packets, and recipients we would only reach through
 /// an X448 key.
-fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Recipients, EngineError> {
+/// Also which of `secrets` to leave out of the key ring: those with an
+/// addressed component under weak protection (`weak_protection`). Such a
+/// key's other addressed components count as weak too, so a key is never
+/// addressed yet missing from the ring.
+fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
+              -> Result<(Recipients, Vec<bool>), EngineError> {
     let Message::Encrypted { esk, edata, .. } = message else { return Err(EngineError::Malformed) };
     if matches!(edata, Edata::SymEncryptedData { .. }) {
         return Err(EngineError::NotIntegrityProtected);
@@ -1070,29 +1100,47 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Reci
     if esk.len() > MAX_SESSION_KEYS {
         return Err(EngineError::Malformed);
     }
-    let mut found = Recipients { addressed: false, locked: false, refused: false,
+    let mut found = Recipients { addressed: false, locked: false, refused: false, weak: false,
                                  gnupg_aead: matches!(edata, Edata::GnupgAeadData { .. }) };
-    for pkesk in esk.iter().filter_map(|e| match e {
+    let pkesks: Vec<_> = esk.iter().filter_map(|e| match e {
         Esk::PublicKeyEncryptedSessionKey(p) => Some(p),
         Esk::SymKeyEncryptedSessionKey(_) => None,
-    }) {
-        for key in secrets {
+    }).collect();
+    let mut excluded = Vec::with_capacity(secrets.len());
+    for key in secrets {
+        // (refused algorithm, weak protection, locked) of each addressed component.
+        let mut matched = Vec::new();
+        for pkesk in &pkesks {
             if pkesk.match_identity(&key.primary_key) {
-                found.note(refused_algorithm(key.primary_key.algorithm()),
-                           key.primary_key.secret_params().is_encrypted());
+                let params = key.primary_key.secret_params();
+                matched.push((refused_algorithm(key.primary_key.algorithm()),
+                              weak_protection(params), params.is_encrypted()));
             }
             for sub in &key.secret_subkeys {
                 if pkesk.match_identity(&sub.key) {
-                    found.note(refused_algorithm(sub.key.algorithm()),
-                               sub.key.secret_params().is_encrypted());
+                    let params = sub.key.secret_params();
+                    matched.push((refused_algorithm(sub.key.algorithm()),
+                                  weak_protection(params), params.is_encrypted()));
                 }
             }
         }
+        // A weak component is never unlocked, even on a refused algorithm:
+        // rPGP tries every addressed component of every key in the ring.
+        let weak = matched.iter().any(|&(_, weak, _)| weak);
+        for (refused, _, locked) in matched {
+            found.note(refused, weak, locked);
+        }
+        excluded.push(weak);
     }
-    if found.refused && !found.addressed {
-        return Err(EngineError::Unsupported);
+    if !found.addressed {
+        if found.refused {
+            return Err(EngineError::Unsupported);
+        }
+        if found.weak {
+            return Err(EngineError::PolicyViolation);
+        }
     }
-    Ok(found)
+    Ok((found, excluded))
 }
 
 #[derive(Clone, Copy)]
@@ -1103,14 +1151,19 @@ struct Recipients {
     locked: bool,
     /// One of our keys is a recipient, but only through a refused algorithm.
     refused: bool,
+    /// One of our keys is a recipient, but it is under malleable or legacy
+    /// CFB protection (`weak_protection`), which decryption refuses.
+    weak: bool,
     /// The container is GnuPG's OCB packet (type 20), not SEIPD.
     gnupg_aead: bool,
 }
 
 impl Recipients {
-    fn note(&mut self, refused: bool, locked: bool) {
+    fn note(&mut self, refused: bool, weak: bool, locked: bool) {
         if refused {
             self.refused = true;
+        } else if weak {
+            self.weak = true;
         } else {
             self.addressed = true;
             self.locked |= locked;
