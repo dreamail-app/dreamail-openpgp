@@ -863,10 +863,17 @@ impl Gpg {
 
     /// A key as GnuPG 2.4 makes it by default (Ed25519 + Cv25519,
     /// advertising AEAD), without a passphrase. Returns (secret, public), armored.
+    /// A key whose Ed25519 seed begins with 0x00 is replaced: rPGP refuses
+    /// it unprotected (issue #16, tested on its own below).
     fn generate(&self, uid: &str) -> (Vec<u8>, Vec<u8>) {
-        self.run(&["--quick-generate-key", uid, "default", "default", "never"], b"");
-        (self.run(&["--armor", "--export-secret-keys", uid], b""),
-         self.run(&["--armor", "--export", uid], b""))
+        loop {
+            self.run(&["--quick-generate-key", uid, "default", "default", "never"], b"");
+            if mpi(&ed25519_secret(&self.run(&["--export-secret-keys", uid], b"")).1).1[0] != 0 {
+                return (self.run(&["--armor", "--export-secret-keys", uid], b""),
+                        self.run(&["--armor", "--export", uid], b""));
+            }
+            self.run(&["--yes", "--delete-secret-and-public-key", &gpg_fingerprint(self, uid)], b"");
+        }
     }
 
     /// `gpg --encrypt` (binary) to `to`, with extra options.
