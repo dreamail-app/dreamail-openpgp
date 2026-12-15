@@ -1329,14 +1329,89 @@ fn a_gnupg_default_key_signs_with_its_primary_key_after_reprotection() {
         .collect();
     assert_eq!(issuers, std::slice::from_ref(&primary));
     assert!(good_signer(&engine::verify_detached(data, &signature, &public, now()).unwrap()));
+    assert_eq!(gpg_valid_signer(&gpg, data, &signature), primary);
+}
+
+/// `gpg --verify` of a detached signature: the fingerprint in VALIDSIG.
+fn gpg_valid_signer(gpg: &Gpg, data: &[u8], signature: &[u8]) -> String {
     let data_path = gpg.home.join("data");
     let sig_path = gpg.home.join("data.asc");
     std::fs::write(&data_path, data).unwrap();
-    std::fs::write(&sig_path, &signature).unwrap();
+    std::fs::write(&sig_path, signature).unwrap();
     let status = String::from_utf8(gpg.run(&["--status-fd", "1", "--verify",
         sig_path.to_str().unwrap(), data_path.to_str().unwrap()], b"")).unwrap();
     let valid = status.lines().find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG ")).expect("gpg --verify");
-    assert_eq!(valid.split(' ').next(), Some(primary.as_str()), "{status}");
+    valid.split(' ').next().unwrap().to_owned()
+}
+
+/// The primary key's S2K usage and what follows it, in a binary GnuPG
+/// export of an Ed25519 (EdDSALegacy, v4) key.
+fn ed25519_secret(binary: &[u8]) -> (u8, Vec<u8>) {
+    let (_, body) = packets(binary).into_iter().find(|(tag, _)| *tag == 5).expect("secret key packet");
+    assert_eq!((body[0], body[5]), (4, 22), "v4 EdDSALegacy");
+    let public_mpi = 7 + body[6] as usize; // version, time, algorithm, OID length, OID
+    let bits = u16::from_be_bytes([body[public_mpi], body[public_mpi + 1]]) as usize;
+    let usage_at = public_mpi + 2 + bits.div_ceil(8);
+    (body[usage_at], body[usage_at + 1..].to_vec())
+}
+
+/// An MPI's bit count and bytes.
+fn mpi(data: &[u8]) -> (u16, &[u8]) {
+    let bits = u16::from_be_bytes([data[0], data[1]]);
+    (bits, &data[2..2 + (bits as usize).div_ceil(8)])
+}
+
+/// Issue #16, rpgp/rpgp#901. GnuPG writes an Ed25519 seed that begins with
+/// 0x00 as a padded MPI (256 bits, 32 bytes); rPGP checks the checksum of an
+/// unprotected key against its own minimal re-encoding, so it refuses the
+/// whole file. The same key protected with a passphrase (`gpg --passwd`)
+/// imports, re-protects and signs. About 1 key in 256 is affected; the loop
+/// stops at 2,000 (a miss has a chance of about 4 in 10,000).
+#[test]
+fn a_gnupg_key_whose_seed_begins_with_zero_is_refused_until_protected() {
+    use engine::outbound::{self, SigningOptions, SigningUsability};
+    let gpg = Gpg::new();
+    let (uid, binary) = (0..2000)
+        .find_map(|i| {
+            let uid = format!("zero{i}@example.org");
+            gpg.run(&["--quick-generate-key", &uid, "default", "default", "never"], b"");
+            let binary = gpg.run(&["--export-secret-keys", &uid], b"");
+            let (usage, secret) = ed25519_secret(&binary);
+            assert_eq!(usage, 0, "unprotected");
+            (mpi(&secret).1[0] == 0).then_some((uid, binary))
+        })
+        .expect("no GnuPG key with a 0x00 Ed25519 seed in 2,000 attempts");
+    let secret = ed25519_secret(&binary).1;
+    let (bits, seed) = mpi(&secret);
+    assert_eq!((bits, seed.len()), (256, 32), "GnuPG's padded MPI");
+    let armored = gpg.run(&["--armor", "--export-secret-keys", &uid], b"");
+    let fixed = "rPGP now reads GnuPG's padded seed (rpgp/rpgp#901): \
+                 update DreaMail's import message and close dreamail-openpgp#16";
+    for input in [&binary, &armored] {
+        assert_eq!(engine::read_keys(input).map(|_| ()), Err(EngineError::Malformed), "{fixed}");
+        assert_eq!(engine::inspect_keys(input, now()).map(|_| ()), Err(EngineError::Malformed), "{fixed}");
+        assert_eq!(engine::import_secret(input, now()).map(|_| ()), Err(EngineError::Malformed), "{fixed}");
+        assert_eq!(outbound::reprotect_secret(input, b"", b"pw", now()).map(|_| ()),
+                   Err(EngineError::Malformed), "{fixed}");
+    }
+
+    // The workaround: a passphrase in GnuPG, then export again.
+    let primary = gpg_fingerprint(&gpg, &uid);
+    gpg.run(&["--passphrase", "gpg-pw", "--passwd", &primary], b"");
+    let protected = gpg.run(&["--passphrase", "gpg-pw", "--armor", "--export-secret-keys", &uid], b"");
+    let protected_binary = gpg.run(&["--passphrase", "gpg-pw", "--export-secret-keys", &uid], b"");
+    assert_eq!(ed25519_secret(&protected_binary).0, 254, "S2K usage 254 (CFB, SHA-1 check)");
+    let summary = &engine::import_secret(&protected, now()).unwrap().keys[0];
+    assert_eq!(summary.fingerprint, primary);
+    assert_eq!(summary.signing_usability, SigningUsability::NeedsReprotection);
+    let reprotected = outbound::reprotect_secret(&protected, b"gpg-pw", b"pw", now()).unwrap();
+    assert_eq!(reprotected.keys[0].signing_usability, SigningUsability::Usable);
+    let public = gpg.run(&["--armor", "--export", &uid], b"");
+    let data = b"Content-Type: text/plain\r\n\r\nsigned with a 0x00 seed\r\n";
+    let signature = outbound::sign_detached(data, &public, &reprotected.armored, b"pw",
+                                            &SigningOptions::default(), now()).unwrap();
+    assert!(good_signer(&engine::verify_detached(data, &signature, &public, now()).unwrap()));
+    assert_eq!(gpg_valid_signer(&gpg, data, &signature), primary);
 }
 
 /// A `v4_compatible` key for the GnuPG tests, with the real clock.
