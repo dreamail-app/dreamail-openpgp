@@ -1,11 +1,9 @@
-//! Outbound policy and ABI regressions. All keys are generated at runtime.
-use dreamail_rpgp::{
-    engine::{
-        self,
-        outbound::{self, *},
-        EngineError, SignatureResult, Validity,
-    },
-    *,
+//! Outbound policy regressions; the C ABI ones are in `ffi.rs`. All keys are
+//! generated at runtime.
+use dreamail_rpgp::engine::{
+    self,
+    outbound::{self, *},
+    EngineError, SignatureResult, Validity,
 };
 use pgp::{
     composed::{
@@ -15,30 +13,14 @@ use pgp::{
     packet::{SignatureType, SubpacketData},
     types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey},
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     io::Read,
-    ptr,
     sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
-const PW: &[u8] = b"test-only-long-passphrase";
-fn now() -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(1_800_000_000)
-}
-fn generated(profile: Profile, uid: &str) -> GeneratedKeyMaterial {
-    generate_key(
-        &KeyGenerationOptions {
-            schema_version: 1,
-            profile,
-            user_id: uid.into(),
-            expires_in_secs: DEFAULT_EXPIRY_SECS,
-        },
-        PW,
-        now(),
-    )
-    .unwrap()
-}
+mod common;
+use common::*;
 
 #[test]
 #[ignore = "2000 production Argon2id-protected keys; run explicitly for issue #16"]
@@ -52,14 +34,6 @@ fn generated_modern_keys_survive_2000_import_roundtrips() {
             .unwrap_or_else(|error| panic!("import {iteration}: {error:?}"));
         assert_eq!(imported.keys, vec![key.key], "import {iteration}");
     }
-}
-fn alice() -> &'static GeneratedKeyMaterial {
-    static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
-    KEY.get_or_init(|| generated(Profile::Modern, "Alice <alice@example.org>"))
-}
-fn bob() -> &'static GeneratedKeyMaterial {
-    static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
-    KEY.get_or_init(|| generated(Profile::NistCurves, "Bob <bob@example.org>"))
 }
 fn carol() -> &'static GeneratedKeyMaterial {
     static KEY: OnceLock<GeneratedKeyMaterial> = OnceLock::new();
@@ -75,23 +49,6 @@ fn enc_options() -> EncryptionOptions {
 }
 fn bundle() -> Vec<u8> {
     [alice().public_key.as_slice(), bob().public_key.as_slice()].concat()
-}
-fn public(bytes: &[u8]) -> SignedPublicKey {
-    SignedPublicKey::from_armor_single(bytes).unwrap().0
-}
-fn private(bytes: &[u8]) -> SignedSecretKey {
-    SignedSecretKey::from_armor_single(bytes).unwrap().0
-}
-fn unprotected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
-    let mut secret = private(&key.secret_key);
-    secret
-        .primary_key
-        .remove_password(&Password::from(PW))
-        .unwrap();
-    for sub in &mut secret.secret_subkeys {
-        sub.key.remove_password(&Password::from(PW)).unwrap();
-    }
-    secret
 }
 fn cfb_protected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
     let mut secret = unprotected(key);
@@ -825,165 +782,6 @@ fn a_revoked_signing_subkey_falls_back_to_the_primary_only_by_default() {
     );
 }
 
-#[test]
-fn reprotection_checks_every_component_before_unlock_and_returns_no_partial_key() {
-    use pgp::types::EncryptedSecretParams;
-    let mut key = private(&alice().secret_key);
-    let sub = &mut key.secret_subkeys[1].key;
-    *sub = pgp::packet::SecretSubkey::new(
-        sub.public_key().clone(),
-        SecretParams::Encrypted(EncryptedSecretParams::new(
-            vec![0; 32].into(),
-            S2kParams::Aead {
-                sym_alg: SymmetricKeyAlgorithm::AES256,
-                aead_mode: AeadAlgorithm::Gcm,
-                s2k: StringToKey::Argon2 {
-                    salt: [0; 16],
-                    t: 4,
-                    p: 1,
-                    m_enc: 16,
-                },
-                nonce: vec![0; 12].into(),
-            },
-        )),
-    )
-    .unwrap();
-    let invalid = key.to_armored_bytes(ArmorOptions::default()).unwrap();
-    assert_eq!(
-        reprotect_secret(&invalid, b"wrong", PW, now()).err(),
-        Some(EngineError::PolicyViolation)
-    );
-
-    let mut mixed = private(&alice().secret_key);
-    mixed.secret_subkeys[1]
-        .key
-        .remove_password(&Password::from(PW))
-        .unwrap();
-    mixed.secret_subkeys[1]
-        .key
-        .set_password_with_s2k(
-            &Password::from("different"),
-            S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V6),
-        )
-        .unwrap();
-    let mixed = mixed.to_armored_bytes(ArmorOptions::default()).unwrap();
-    unsafe {
-        let result = dm_pgp_reprotect_secret(input(&mixed), input(PW), input(PW), 1_800_000_000);
-        assert_eq!(ffi_json(&result.json)["error"], "bad_passphrase");
-        assert_eq!(result.data.len, 0);
-        dm_pgp_free(result);
-    }
-    private(&mixed)
-        .primary_key
-        .remove_password(&Password::from(PW))
-        .unwrap();
-}
-
-#[test]
-fn reprotection_abi_and_limits_are_fail_closed() {
-    assert_eq!(
-        reprotect_secret(&alice().secret_key, PW, b"", now()).err(),
-        Some(EngineError::PassphraseRequired)
-    );
-    for (old, new) in [
-        (vec![0; MAX_PASSPHRASE + 1], PW.to_vec()),
-        (PW.to_vec(), vec![0; MAX_PASSPHRASE + 1]),
-    ] {
-        assert_eq!(
-            reprotect_secret(&alice().secret_key, &old, &new, now()).err(),
-            Some(EngineError::TooLarge)
-        );
-    }
-    assert_eq!(
-        reprotect_secret(&alice().public_key, PW, PW, now()).err(),
-        Some(EngineError::NoSecretKey)
-    );
-    let multiple = [alice().secret_key.as_slice(), bob().secret_key.as_slice()].concat();
-    assert_eq!(
-        reprotect_secret(&multiple, PW, PW, now()).err(),
-        Some(EngineError::NoSecretKey)
-    );
-    let mut many = private(&alice().secret_key);
-    many.secret_subkeys = vec![many.secret_subkeys[0].clone(); MAX_REPROTECT_COMPONENTS];
-    let many = many.to_armored_bytes(ArmorOptions::default()).unwrap();
-    assert_eq!(
-        reprotect_secret(&many, b"wrong", PW, now()).err(),
-        Some(EngineError::TooLarge)
-    );
-    unsafe {
-        for (secret, old, new, time, error) in [
-            (
-                input(&alice().secret_key),
-                input(b"wrong"),
-                input(PW),
-                1_800_000_000,
-                "bad_passphrase",
-            ),
-            (
-                input(&alice().secret_key),
-                input(PW),
-                input(b""),
-                1_800_000_000,
-                "passphrase_required",
-            ),
-            (
-                input(b"garbage"),
-                input(PW),
-                input(PW),
-                1_800_000_000,
-                "malformed",
-            ),
-            (
-                input(&alice().secret_key),
-                input(PW),
-                input(PW),
-                0,
-                "internal",
-            ),
-            (
-                DMInput {
-                    ptr: ptr::null(),
-                    len: 1,
-                },
-                input(PW),
-                input(PW),
-                1_800_000_000,
-                "invalid_options",
-            ),
-            (
-                DMInput {
-                    ptr: ptr::null(),
-                    len: MAX_KEY_INPUT + 1,
-                },
-                input(PW),
-                input(PW),
-                1_800_000_000,
-                "too_large",
-            ),
-        ] {
-            let result = dm_pgp_reprotect_secret(secret, old, new, time);
-            assert_eq!(ffi_json(&result.json)["error"], error);
-            assert_eq!(result.data.len, 0);
-            dm_pgp_free(result);
-        }
-        let plain = unprotected(alice())
-            .to_armored_bytes(ArmorOptions::default())
-            .unwrap();
-        let result = dm_pgp_reprotect_secret(input(&plain), input(b""), input(PW), 1_800_000_000);
-        assert_eq!(
-            ffi_json(&result.json)["keys"][0]["subkeys"][0]["signing_usability"],
-            "usable"
-        );
-        let bytes = std::slice::from_raw_parts(result.data.ptr, result.data.len);
-        assert_eq!(engine::inspect_keys(bytes, now()).unwrap()[0], alice().key);
-        dm_pgp_free(result);
-    }
-    assert!(capabilities()["operations"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("reprotect_secret")));
-}
-
 fn metadata(cert: &mut SignedPublicKey, change: impl FnOnce(&mut pgp::packet::SignatureConfig)) {
     let mut config = cert.details.direct_signatures[0].config().unwrap().clone();
     change(&mut config);
@@ -1145,28 +943,6 @@ fn signing_inspection_distinguishes_public_missing_secret_and_usable_keys() {
             .all(|s| s.signing_usability == SigningUsability::NotEligible));
         assert!(engine::inspect_keys(&key.revocation, now()).unwrap()[0].subkeys.iter()
             .all(|s| s.signing_usability == SigningUsability::NotEligible));
-    }
-}
-
-#[test]
-fn signing_inspection_serializes_usability_through_the_c_abi() {
-    let mut unprotected = private(&alice().secret_key);
-    unprotected.secret_subkeys[0].key.remove_password(&Password::from(PW)).unwrap();
-    let unprotected = unprotected.to_armored_bytes(ArmorOptions::default()).unwrap();
-    for (bytes, expected) in [
-        (alice().public_key.as_slice(), "no_secret_key"),
-        (alice().secret_key.as_slice(), "usable"),
-        (unprotected.as_slice(), "needs_reprotection"),
-    ] {
-        unsafe {
-            let reply = dm_pgp_inspect_keys(bytes.as_ptr(), bytes.len(), 1_800_000_000);
-            let json = ffi_json(&reply.json);
-            dm_pgp_free(reply);
-            assert_eq!(json["ok"], true);
-            assert_eq!(json["keys"][0]["subkeys"][0]["can_sign_outbound"], true);
-            assert_eq!(json["keys"][0]["subkeys"][0]["signing_usability"], expected);
-            assert_eq!(json["keys"][0]["subkeys"][1]["signing_usability"], "not_eligible");
-        }
     }
 }
 
@@ -1423,192 +1199,6 @@ fn negotiation_requires_authenticated_common_gcm_and_no_legacy_fallback() {
         plan_encryption(&bundle(), &options, now()),
         Err(EngineError::NoEncryptionKey)
     );
-}
-
-#[test]
-fn strict_options_limits_and_abi_errors_are_fail_closed() {
-    assert_eq!(
-        outbound::options::<SigningOptions>(br#"{}"#)
-            .unwrap()
-            .schema_version,
-        1
-    );
-    assert!(outbound::options::<SigningOptions>(br#"{"hash":"sha1"}"#).is_err());
-    assert!(
-        outbound::options::<SigningOptions>(br#"{"schema_version":1,"schema_version":2}"#).is_err()
-    );
-    let opts = KeyGenerationOptions {
-        schema_version: 2,
-        profile: Profile::Modern,
-        user_id: "Alice".into(),
-        expires_in_secs: 1,
-    };
-    assert_eq!(
-        generate_key(&opts, PW, now()).err(),
-        Some(EngineError::InvalidOptions)
-    );
-    let opts = KeyGenerationOptions {
-        schema_version: 1,
-        expires_in_secs: 0,
-        ..opts
-    };
-    assert_eq!(
-        generate_key(&opts, PW, now()).err(),
-        Some(EngineError::InvalidOptions)
-    );
-    let opts = KeyGenerationOptions {
-        expires_in_secs: 1,
-        user_id: "Alice\nInjected".into(),
-        ..opts
-    };
-    assert_eq!(
-        generate_key(&opts, PW, now()).err(),
-        Some(EngineError::InvalidOptions)
-    );
-    unsafe {
-        let result = dm_pgp_capabilities();
-        assert!(ffi_json(&result.json)["ok"].as_bool().unwrap());
-        dm_pgp_free(result);
-        let invalid = DMInput {
-            ptr: ptr::null(),
-            len: 1,
-        };
-        let empty = DMInput {
-            ptr: ptr::null(),
-            len: 0,
-        };
-        let result = dm_pgp_generate_key(invalid, empty, 1_800_000_000);
-        assert_eq!(ffi_json(&result.json)["error"], "invalid_options");
-        assert_eq!(result.secret_key.len, 0);
-        assert_eq!(result.revocation.len, 0);
-        dm_pgp_free_key_material(result);
-        let options = serde_json::to_vec(&json!({"user_id":"Alice <alice@example.org>"})).unwrap();
-        let result = dm_pgp_generate_key(input(&options), input(PW), 0);
-        assert_eq!(ffi_json(&result.json)["error"], "internal");
-        dm_pgp_free_key_material(result);
-        let result = dm_pgp_sign_detached(
-            input(b"hello"),
-            input(&alice().public_key),
-            input(&alice().secret_key),
-            input(PW),
-            input(br#"{"schema_version":2}"#),
-            1_800_000_000,
-        );
-        assert_eq!(ffi_json(&result.json)["error"], "invalid_options");
-        assert_eq!(result.data.len, 0);
-        dm_pgp_free(result);
-        let too_big = DMInput {
-            ptr: b"x".as_ptr(),
-            len: engine::MAX_INPUT + 1,
-        };
-        let valid = serde_json::to_vec(&json!({"recipient_fingerprints": [alice().key.fingerprint], "sender_fingerprint": alice().key.fingerprint})).unwrap();
-        let result = dm_pgp_encrypt(too_big, empty, input(&valid), 1_800_000_000);
-        assert_eq!(ffi_json(&result.json)["error"], "too_large");
-        assert!(!ffi_json(&result.json)["ok"].as_bool().unwrap());
-        assert_eq!(result.data.len, 0);
-        dm_pgp_free(result);
-    }
-}
-fn input(bytes: &[u8]) -> DMInput {
-    DMInput {
-        ptr: bytes.as_ptr(),
-        len: bytes.len(),
-    }
-}
-unsafe fn ffi_json(buffer: &DMBuffer) -> Value {
-    serde_json::from_slice(std::slice::from_raw_parts(buffer.ptr, buffer.len)).unwrap()
-}
-
-#[test]
-fn every_outbound_abi_success_path_owns_and_releases_its_buffers() {
-    unsafe {
-        let options = serde_json::to_vec(&json!({"user_id":"ABI <abi@example.org>"})).unwrap();
-        let key = dm_pgp_generate_key(input(&options), input(PW), 1_800_000_000);
-        let meta = ffi_json(&key.json);
-        assert_eq!(meta["ok"], true);
-        assert!(key.public_key.len > 0 && key.secret_key.len > 0 && key.revocation.len > 0);
-        assert!(
-            !String::from_utf8_lossy(std::slice::from_raw_parts(key.json.ptr, key.json.len))
-                .contains("BEGIN PGP")
-        );
-        let public = std::slice::from_raw_parts(key.public_key.ptr, key.public_key.len);
-        let secret = std::slice::from_raw_parts(key.secret_key.ptr, key.secret_key.len);
-        let fingerprint = meta["key"]["fingerprint"].as_str().unwrap();
-        let options = serde_json::to_vec(
-            &json!({"recipient_fingerprints":[fingerprint],"sender_fingerprint":fingerprint}),
-        )
-        .unwrap();
-        let plan = dm_pgp_plan_encryption(input(public), input(&options), 1_800_000_000);
-        assert_eq!(
-            ffi_json(&plan.json)["plan"]["recipients"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        dm_pgp_free(plan);
-        let signature = dm_pgp_sign_detached(
-            input(b"ABI test"),
-            input(public),
-            input(secret),
-            input(PW),
-            input(b"{}"),
-            1_800_000_000,
-        );
-        assert_eq!(ffi_json(&signature.json)["ok"], true);
-        let verified = dm_pgp_verify_detached(
-            b"ABI test".as_ptr(),
-            8,
-            signature.data.ptr,
-            signature.data.len,
-            public.as_ptr(),
-            public.len(),
-            1_800_000_000,
-        );
-        assert_eq!(ffi_json(&verified.json)["signatures"][0]["status"], "good");
-        dm_pgp_free(verified);
-        dm_pgp_free(signature);
-        for sign in [false, true] {
-            let result = if sign {
-                dm_pgp_sign_encrypt(
-                    input(b"ABI test"),
-                    input(public),
-                    input(&options),
-                    input(secret),
-                    input(PW),
-                    input(b"{}"),
-                    1_800_000_000,
-                )
-            } else {
-                dm_pgp_encrypt(
-                    input(b"ABI test"),
-                    input(public),
-                    input(&options),
-                    1_800_000_000,
-                )
-            };
-            assert_eq!(ffi_json(&result.json)["ok"], true);
-            let decoded = dm_pgp_decrypt(
-                result.data.ptr,
-                result.data.len,
-                secret.as_ptr(),
-                secret.len(),
-                PW.as_ptr(),
-                PW.len(),
-                public.as_ptr(),
-                public.len(),
-                1_800_000_000,
-            );
-            assert_eq!(ffi_json(&decoded.json)["ok"], true);
-            assert_eq!(
-                std::slice::from_raw_parts(decoded.data.ptr, decoded.data.len),
-                b"ABI test"
-            );
-            dm_pgp_free(decoded);
-            dm_pgp_free(result);
-        }
-        dm_pgp_free_key_material(key);
-    }
 }
 
 #[test]
@@ -2042,44 +1632,8 @@ fn a_future_binding_beside_the_current_one_does_not_block_signing() {
 }
 
 // Certificate refresh uses real owner signatures, including revocation-only updates.
-fn armor(cert: &SignedPublicKey) -> Vec<u8> {
-    cert.to_armored_bytes(ArmorOptions::default()).unwrap()
-}
 fn refresh(stored: &SignedPublicKey, update: &SignedPublicKey, at: SystemTime) -> engine::Import {
     engine::certificates::merge_certificates(&armor(stored), &armor(update), at).unwrap()
-}
-fn changed_config(
-    sig: &pgp::packet::Signature,
-    created: u32,
-    expiry: Option<u32>,
-) -> pgp::packet::SignatureConfig {
-    let mut config = sig.config().unwrap().clone();
-    config.hashed_subpackets.retain(|p| {
-        !matches!(
-            p.data,
-            SubpacketData::SignatureCreationTime(_) | SubpacketData::KeyExpirationTime(_)
-        )
-    });
-    config.hashed_subpackets.push(
-        pgp::packet::Subpacket::regular(SubpacketData::SignatureCreationTime(
-            pgp::types::Timestamp::from_secs(created),
-        ))
-        .unwrap(),
-    );
-    if let Some(expiry) = expiry {
-        config.hashed_subpackets.push(
-            pgp::packet::Subpacket::regular(SubpacketData::KeyExpirationTime(
-                pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(expiry).unwrap()),
-            ))
-            .unwrap(),
-        );
-    }
-    config.hashed_subpackets = config
-        .hashed_subpackets
-        .into_iter()
-        .map(|p| pgp::packet::Subpacket::regular(p.data).unwrap())
-        .collect();
-    config
 }
 fn renewed(cert: &SignedPublicKey, created: u32, expiry: Option<u32>) -> SignedPublicKey {
     let mut cert = cert.clone();
@@ -2293,95 +1847,6 @@ fn dropped_in_either_copy(old: &SignedPublicKey, forged: &SignedPublicKey) {
     assert_eq!(refresh(forged, old, now()).armored, clean);
     let revoked = refresh(forged, &public(&bob().revocation), now());
     assert_eq!(revoked.keys[0].validity, Validity::Revoked);
-}
-#[test]
-fn certificate_merge_limits_and_c_abi_are_atomic() {
-    use engine::certificates::*;
-    let old = public(&bob().public_key);
-    let mut many = old.clone();
-    let key = unprotected(bob());
-    // Identical copies count once; distinct owner signatures count each.
-    many.details.direct_signatures =
-        vec![many.details.direct_signatures[0].clone(); MAX_MERGE_SIGNATURES];
-    assert!(merge_certificates(&armor(&old), &armor(&many), now()).is_ok());
-    many.details.direct_signatures = (0..MAX_MERGE_SIGNATURES as u32)
-        .map(|i| {
-            changed_config(&old.details.direct_signatures[0], 1_800_000_000 - i, None)
-                .sign_key(&key.primary_key, &Password::empty(), &old.primary_key)
-                .unwrap()
-        })
-        .collect();
-    assert!(matches!(
-        merge_certificates(&armor(&old), &armor(&many), now()),
-        Err(EngineError::TooLarge)
-    ));
-    many = old.clone();
-    many.details.users = vec![many.details.users[0].clone(); MAX_MERGE_COMPONENTS];
-    assert!(matches!(
-        merge_certificates(&armor(&old), &armor(&many), now()),
-        Err(EngineError::TooLarge)
-    ));
-    assert!(matches!(
-        merge_certificates(&vec![0; MAX_KEY_INPUT + 1], &armor(&old), now()),
-        Err(EngineError::TooLarge)
-    ));
-    assert!(merge_certificates(&[], &armor(&old), now()).is_err());
-    let two = [bob().public_key.as_slice(), bob().public_key.as_slice()].concat();
-    assert!(matches!(
-        merge_certificates(&two, &armor(&old), now()),
-        Err(EngineError::InvalidOptions)
-    ));
-    unsafe {
-        let input = |b: &[u8]| DMInput {
-            ptr: b.as_ptr(),
-            len: b.len(),
-        };
-        let result = dm_pgp_merge_certificates(
-            input(&bob().public_key),
-            input(&bob().public_key),
-            1_800_000_000,
-        );
-        let json: Value =
-            serde_json::from_slice(std::slice::from_raw_parts(result.json.ptr, result.json.len))
-                .unwrap();
-        assert_eq!(json["ok"], true);
-        assert_eq!(json["keys"][0]["has_secret"], false);
-        assert_eq!(
-            engine::inspect_keys(
-                std::slice::from_raw_parts(result.data.ptr, result.data.len),
-                now()
-            )
-            .unwrap()[0]
-                .fingerprint,
-            bob().key.fingerprint
-        );
-        dm_pgp_free(result);
-        for bad in [
-            input(&alice().public_key),
-            DMInput {
-                ptr: ptr::null(),
-                len: 1,
-            },
-            DMInput {
-                ptr: ptr::null(),
-                len: MAX_KEY_INPUT + 1,
-            },
-        ] {
-            let result = dm_pgp_merge_certificates(input(&bob().public_key), bad, 1_800_000_000);
-            let json: Value = serde_json::from_slice(std::slice::from_raw_parts(
-                result.json.ptr,
-                result.json.len,
-            ))
-            .unwrap();
-            assert_eq!(json["ok"], false);
-            assert_eq!(result.data.len, 0);
-            dm_pgp_free(result);
-        }
-    }
-    assert!(capabilities()["operations"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("merge_certificates")));
 }
 
 #[test]
