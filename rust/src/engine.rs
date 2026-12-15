@@ -1124,7 +1124,9 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
                 }
             }
         }
-        let weak = matched.iter().any(|&(refused, weak, _)| weak && !refused);
+        // A weak component is never unlocked, even on a refused algorithm:
+        // rPGP tries every addressed component of every key in the ring.
+        let weak = matched.iter().any(|&(_, weak, _)| weak);
         for (refused, _, locked) in matched {
             found.note(refused, weak, locked);
         }
