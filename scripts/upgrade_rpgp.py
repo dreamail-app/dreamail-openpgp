@@ -359,7 +359,6 @@ def main(argv: list[str]) -> int:
         "- [ ] `rust/src/engine.rs` policy still holds (algorithms, hashes, validity, limits, "
         "error mapping: typed vs untyped errors, `enable_gnupg_aead`)",
         "- [ ] `cx448` still mandatory? Ed448/X448 refusal unchanged",
-        "- [ ] SEIPD v2 AEAD-octet underflow (`rust/Cargo.toml` comment, README) fixed or not",
         "- [ ] `rust/deny.toml` ignores still needed (rsa, crypto-bigint); README known limits",
         "- [ ] new crates: licence files, licences/README.md if supplied from upstream",
         "- [ ] SECURITY_STATUS at the new commit: audits unchanged",

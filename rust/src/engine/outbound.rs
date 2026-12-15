@@ -217,7 +217,10 @@ fn retime(sig: &Signature, now: Timestamp, expiry: u32) -> Result<SignatureConfi
     );
     c.hashed_subpackets.push(
         Subpacket::regular(SubpacketData::KeyExpirationTime(
-            pgp::types::Duration::from_secs(expiry),
+            // Zero is refused before keys are made: it would mean no expiry.
+            pgp::types::ExpirationDuration::from_secs(
+                std::num::NonZero::new(expiry).ok_or(EngineError::Internal)?,
+            ),
         ))
         .map_err(|_| EngineError::Internal)?,
     );
@@ -595,8 +598,8 @@ fn binding<'a>(
     {
         return Err(EngineError::PolicyViolation);
     }
-    if sig.key_expiration_time().is_some_and(|d| {
-        d.as_secs() != 0 && now_secs(now) >= secs(sub.key.created_at()) + u64::from(d.as_secs())
+    if sig.key_expiration_time().and_then(|d| d.as_secs()).is_some_and(|d| {
+        now_secs(now) >= secs(sub.key.created_at()) + u64::from(d)
     }) {
         return Err(EngineError::KeyExpired);
     }
@@ -696,7 +699,8 @@ fn check_reprotection_input(version: KeyVersion, params: &SecretParams) -> Resul
     let SecretParams::Encrypted(encrypted) = params else {
         return Ok(());
     };
-    // shortcut: rPGP 0.21.1 normalizes usage 255 to Cfb, revisit after its parser fix.
+    // Usage 254 only: rPGP (since 0.22) parses usage 255, malleable CFB with
+    // a two-octet checksum, as `MalleableCfb`, which falls to the refusal.
     let (cipher, s2k) = match encrypted.string_to_key_params() {
         S2kParams::Cfb { sym_alg, s2k, iv }
             if sym_alg.key_size() > 0
@@ -718,7 +722,7 @@ fn check_reprotection_input(version: KeyVersion, params: &SecretParams) -> Resul
             SymmetricKeyAlgorithm::AES128
                 | SymmetricKeyAlgorithm::AES192
                 | SymmetricKeyAlgorithm::AES256
-        ) && nonce.len() == aead_mode.nonce_size()
+        ) && Some(nonce.len()) == aead_mode.nonce_size()
             && matches!(
                 s2k,
                 StringToKey::Argon2 { .. } | StringToKey::IteratedAndSalted { .. }
@@ -1205,8 +1209,8 @@ pub(super) fn inspect_subkeys(
                 })
                 .max_by_key(|s| created(s))
                 .and_then(|s| s.key_expiration_time())
-                .filter(|d| d.as_secs() != 0)
-                .map(|d| secs(sub.key.created_at()) + u64::from(d.as_secs()));
+                .and_then(|d| d.as_secs())
+                .map(|d| secs(sub.key.created_at()) + u64::from(d));
             let fingerprint = fp(&sub.key);
             let can_sign_outbound = primary_ok && sign.is_some();
             let signing_usability = usability(can_sign_outbound, secrets.get(&fingerprint).copied());
@@ -1340,7 +1344,12 @@ mod tests {
             sym_alg: SymmetricKeyAlgorithm::AES256,
             s2k: StringToKey::Reserved { unknown: vec![0; 4].into() }, iv: vec![0; 16].into(),
         };
-        for params in [bad_nonce, bad_iv, private_s2k, S2kParams::LegacyCfb {
+        let malleable = S2kParams::MalleableCfb {
+            sym_alg: SymmetricKeyAlgorithm::AES256,
+            s2k: StringToKey::IteratedAndSalted { hash_alg: HashAlgorithm::Sha256, salt: [0; 8], count: 255 },
+            iv: vec![0; 16].into(),
+        };
+        for params in [bad_nonce, bad_iv, private_s2k, malleable, S2kParams::LegacyCfb {
             sym_alg: SymmetricKeyAlgorithm::AES256, iv: vec![0; 16].into(),
         }] {
             assert_eq!(check_reprotection_input(KeyVersion::V4, &encrypted(params)), Err(EngineError::PolicyViolation));

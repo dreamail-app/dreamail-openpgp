@@ -29,16 +29,16 @@ No ready-made Swift or Objective-C library is adequate (survey of 25 November
 
 rPGP is MIT or Apache-2.0, implements RFC 9580 and 4880, and has been audited
 (Radically Open Security 2024, ETH 2024, Include Security 2019; see its
-[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/56a40045e1d7516e5ec02244ea2884c92bece45f/docs/SECURITY_STATUS.md)).
+[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/a5988a8823f5263ed1208eb082b297de82066f32/docs/SECURITY_STATUS.md)).
 
 ## What is pinned
 
 | | |
 |---|---|
-| rPGP | crate `pgp` `=0.21.1` (crates.io, 11 November 2026), MIT OR Apache-2.0 |
-| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `c7275cbf21850789239e1be05d9a887e6bba6aa8085a81be09ca021c8379baef` |
-| rPGP git tag `v0.21.1` | tag object `953a14294011e564ff2444f8b8574cdfba8d19de`, commit `56a40045e1d7516e5ec02244ea2884c92bece45f` |
-| Every other crate | `rust/Cargo.lock` (152 packages including test-only ones; 145 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
+| rPGP | crate `pgp` `=0.22.1` (crates.io, 11 December 2026), MIT OR Apache-2.0 |
+| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `95380663707de1f3dadd9217979d0df1283ad006c78c08beddd926908c0916d6` |
+| rPGP git tag `v0.22.1` | tag object `03e89bd20e766fef649c8ce406ad6e7d4c4b5290`, commit `a5988a8823f5263ed1208eb082b297de82066f32` |
+| Every other crate | `rust/Cargo.lock` (156 packages including test-only ones; 149 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
 | Rust compiler | `rust/rust-toolchain.toml`: 1.97.0 |
 | Default features | off (`default-features = false`: no bzip2) |
 | GitHub Actions | pinned by full commit SHA |
@@ -85,7 +85,7 @@ rPGP leaves to the application.
 - Ed448 and X448 are refused (`unsupported`; keys are not imported, messages
   only to such keys are not decrypted). rPGP implements them with `cx448`,
   whose README says it has not been audited or reviewed and which ships no
-  licence text. It is a mandatory dependency of rPGP 0.21.1: no feature flag
+  licence text. It is a mandatory dependency of rPGP 0.22.1: no feature flag
   removes it from the build, so the refusal is policy only. Reversible
   decision of the owner.
 
@@ -223,9 +223,9 @@ The GnuPG interoperability tests need a Unix system and GnuPG 2.4.x on
 `PATH` (CI uses the one on the Ubuntu 24.04 runner image). They run it in
 throwaway homes under `/tmp`, with keys generated at run time. Without it
 they fail; they are never skipped. In tests rPGP is built without overflow
-checks, as in release, so that they exercise the shipped arithmetic: rPGP
-0.21.1 underflows (debug panic, release wrap then a bounds-check error) on
-an unknown AEAD octet in a SEIPD v2 header.
+checks, as in release, so that they exercise the shipped arithmetic (up to
+0.21.1, rPGP underflowed on an unknown AEAD octet in a SEIPD v2 header;
+since 0.22 it refuses the octet first).
 
 `make check` runs the same checks; `make licences` regenerates the licence file.
 
@@ -276,8 +276,8 @@ The tests are therefore the gate for an upgrade that passes them. The
 report's checklist is what a person still reads, after the merge: the rPGP
 changelog; whether the policy in `rust/src/engine.rs` still holds (error
 mapping, `enable_gnupg_aead`, refused algorithms); whether `cx448` is still
-mandatory and the SEIPD v2 underflow still there; the `rust/deny.toml`
-ignores and the known limits; licence files of new crates. The upgrade does
+mandatory; the `rust/deny.toml` ignores and the known limits; licence files
+of new crates. The upgrade does
 not reach the app until DreaMail moves its `revision` (below).
 
 The branch is pushed and the pull request opened with the release bot's

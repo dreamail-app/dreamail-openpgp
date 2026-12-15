@@ -123,8 +123,8 @@ fn retimed(config: &SignatureConfig, created: Timestamp, extra: Vec<SubpacketDat
     c
 }
 
-fn days(n: u32) -> pgp::types::Duration {
-    pgp::types::Duration::from_secs(n * 86_400)
+fn days(n: u32) -> pgp::types::ExpirationDuration {
+    pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(n * 86_400).unwrap())
 }
 
 fn good_signer(result: &[SignatureResult]) -> bool {
@@ -1397,7 +1397,7 @@ fn encrypted_to(to: &SignedSecretKey, inner: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &key[..].into(),
                                                       SymmetricKeyAlgorithm::AES256,
-                                                      &public.public_subkeys[0].key)
+                                                      &public.public_subkeys[0].key, false)
         .unwrap()
         .to_writer_with_header(&mut out)
         .unwrap();
@@ -1493,7 +1493,7 @@ fn seipd_v2_to(to: &SignedSecretKey, inner: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let public = to.to_public_key();
     let mut esk = Vec::new();
-    PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key)
+    PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key, false)
         .unwrap()
         .to_writer_with_header(&mut esk)
         .unwrap();

@@ -4,7 +4,8 @@ with its licence expression and the licence texts it ships.
 
 Only normal (not dev or build) dependencies reachable from the crate, for the
 two Apple targets the xcframework is built for. Texts come from each crate's
-own LICENSE*/COPYING*/NOTICE* files in the Cargo registry (run
+own LICENSE*/COPYING*/NOTICE* files, or the files of a LICENSES/ directory
+(REUSE layout), in the Cargo registry (run
 `cargo fetch --locked` first); identical texts are printed once, with the
 crates that share them. A crate that ships no licence file is listed as such
 and fails the check (`--check`), so a missing notice cannot go unnoticed.
@@ -24,7 +25,7 @@ OUT = ROOT / "THIRD_PARTY_LICENSES.md"
 TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 # Crates that publish no licence file: texts taken from upstream (licenses/README.md).
-SUPPLIED = {"bitfields": "bitfields", "bitfields-impl": "bitfields", "crc24": "crc24"}
+SUPPLIED: dict[str, str] = {}
 # Crates with no licence text anywhere upstream (licenses/README.md says why).
 ACKNOWLEDGED = {"cx448"}
 
@@ -61,6 +62,9 @@ def licence_files(package: dict) -> list[Path]:
     directory = Path(package["manifest_path"]).parent
     files = sorted(p for p in directory.iterdir()
                    if p.is_file() and not p.is_symlink() and p.name.lower().startswith(PREFIXES))
+    reuse = directory / "LICENSES"
+    if not files and reuse.is_dir() and not reuse.is_symlink():
+        files = sorted(p for p in reuse.iterdir() if p.is_file() and not p.is_symlink())
     if not files and package["name"] in SUPPLIED:
         files = sorted((ROOT / "licenses" / SUPPLIED[package["name"]]).iterdir())
     return files

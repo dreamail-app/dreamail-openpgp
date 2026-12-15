@@ -1645,7 +1645,7 @@ fn invalid_signing_subkey_bindings_fail_before_using_secret_material() {
                     .retain(|p| !matches!(p.data, SubpacketData::KeyExpirationTime(_)));
                 config.hashed_subpackets.push(
                     pgp::packet::Subpacket::regular(SubpacketData::KeyExpirationTime(
-                        pgp::types::Duration::from_secs(1),
+                        pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(1).unwrap()),
                     ))
                     .unwrap(),
                 );
@@ -2069,7 +2069,7 @@ fn changed_config(
     if let Some(expiry) = expiry {
         config.hashed_subpackets.push(
             pgp::packet::Subpacket::regular(SubpacketData::KeyExpirationTime(
-                pgp::types::Duration::from_secs(expiry),
+                pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(expiry).unwrap()),
             ))
             .unwrap(),
         );
@@ -2965,7 +2965,7 @@ fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
         let mut config = changed_config(&cert.details.direct_signatures[0], 1_800_000_000, None);
         config.hashed_subpackets.push(
             pgp::packet::Subpacket::regular(SubpacketData::SignatureExpirationTime(
-                pgp::types::Duration::from_secs(30),
+                pgp::types::ExpirationDuration::from_secs(std::num::NonZero::new(30).unwrap()),
             ))
             .unwrap(),
         );

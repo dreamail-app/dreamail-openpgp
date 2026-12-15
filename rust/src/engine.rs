@@ -489,9 +489,8 @@ impl<'a> Cert<'a> {
         });
         let newest = grants.clone().map(created).max()?;
         grants.filter(|s| created(s) == newest)
-            .filter_map(|s| s.key_expiration_time())
-            .filter(|d| d.as_secs() != 0)
-            .map(|d| secs(self.cert.primary_key.created_at()) + u64::from(d.as_secs()))
+            .filter_map(|s| s.key_expiration_time().and_then(|d| d.as_secs()))
+            .map(|d| secs(self.cert.primary_key.created_at()) + u64::from(d))
             .min()
     }
 
@@ -598,8 +597,8 @@ impl<'a> Cert<'a> {
             }
             let expired = binding
                 .key_expiration_time()
-                .map(|d| u64::from(d.as_secs()))
-                .filter(|d| *d != 0)
+                .and_then(|d| d.as_secs())
+                .map(u64::from)
                 .is_some_and(|d| now_secs(now) >= secs(sub.key.created_at()) + d);
             let usable = !revoked && !expired
                 && in_force(binding, now, CLOCK_SKEW_SECS);
@@ -618,8 +617,9 @@ fn in_force(sig: &Signature, now: SystemTime, skew: u64) -> bool {
         && made <= now_s + skew
         && !sig
             .signature_expiration_time()
-            .map(|d| u64::from(d.as_secs()))
-            .is_some_and(|d| d != 0 && now_s >= made + d)
+            .and_then(|d| d.as_secs())
+            .map(u64::from)
+            .is_some_and(|d| now_s >= made + d)
 }
 
 // MARK: - Signatures
@@ -699,8 +699,8 @@ fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: Syste
     }
     let signature_expired = sig
         .signature_expiration_time()
-        .map(|d| u64::from(d.as_secs()))
-        .filter(|d| *d != 0)
+        .and_then(|d| d.as_secs())
+        .map(u64::from)
         .is_some_and(|d| now_s >= made + d);
     let summary = cert.summary(None, now);
     match summary.validity {
@@ -865,7 +865,7 @@ pub fn decrypt(
     };
     decrypted = unpack(decrypted, &state, 4).map_err(|e| layer_error(&e))?;
     // Before any plaintext is hashed: rPGP hashes it once per signature.
-    if signature_count(&decrypted) > MAX_SIGNATURES {
+    if signature_count(&decrypted).map_err(|_| EngineError::Internal)? > MAX_SIGNATURES {
         return Err(EngineError::Malformed);
     }
     let mut plaintext = Zeroizing::new(Vec::new());
@@ -883,8 +883,11 @@ pub fn decrypt(
 
     let mut signatures = Vec::new();
     if let Message::Signed { reader, .. } = &decrypted {
-        for index in 0..reader.num_signatures() {
-            let Some(sig) = reader.signature(index).cloned() else { continue };
+        // The plaintext was read to its end: an errored reader cannot get here.
+        for index in 0..reader.num_signatures().map_err(|_| EngineError::Internal)? {
+            let Some(sig) = reader.signature(index).map_err(|_| EngineError::Internal)?.cloned() else {
+                continue;
+            };
             signatures.push(check_signature(&sig, &certs, now, |key| {
                 decrypted.verify_nested_explicit(index, key.as_dyn()).is_ok()
             }));
@@ -894,10 +897,10 @@ pub fn decrypt(
 }
 
 /// Signature and one-pass signature packets in all signed layers.
-fn signature_count(message: &Message<'_>) -> usize {
+fn signature_count(message: &Message<'_>) -> std::io::Result<usize> {
     match message {
-        Message::Signed { reader, .. } => reader.num_signatures() + signature_count(reader.get_ref()),
-        _ => 0,
+        Message::Signed { reader, .. } => Ok(reader.num_signatures()? + signature_count(reader.get_ref()?)?),
+        _ => Ok(0),
     }
 }
 
@@ -927,8 +930,8 @@ fn unpack<'a>(message: Message<'a>, state: &Arc<LayerState>, depth: u8) -> pgp::
         // Signed layers sit between compressed ones, so only those count
         // towards `depth`.
         Message::Signed { mut reader, is_nested } => {
-            let inner = std::mem::replace(reader.get_mut(), placeholder()?);
-            *reader.get_mut() = unpack(inner, state, depth)?;
+            let inner = std::mem::replace(reader.get_mut()?, placeholder()?);
+            *reader.get_mut()? = unpack(inner, state, depth)?;
             Ok(Message::Signed { reader, is_nested })
         }
         other => Ok(other),
@@ -978,13 +981,13 @@ impl Budget<'_> {
     }
 
     fn drain_enclosing(&mut self) -> std::io::Result<()> {
-        let body = self.inner.get_mut();
+        let body = self.inner.get_mut()?;
         std::io::copy(body, &mut std::io::sink())?;
-        let enclosing = body.get_mut();
+        let enclosing = body.get_mut()?;
         only_padding(&mut *enclosing)?;
         // Directly inside the encrypted packet: also what follows that packet.
         if let MessageReader::Edata(edata) = enclosing {
-            only_padding(edata.get_mut().get_mut())?;
+            only_padding(edata.get_mut()?.get_mut()?)?;
         }
         Ok(())
     }
