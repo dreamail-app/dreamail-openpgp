@@ -25,6 +25,11 @@ name: Upgrade rPGP
 # left for a person, who runs Release by hand after merging it (README,
 # "Upgrading rPGP").
 #
+# Issue #16 (rpgp/rpgp#901): when the test that pins rPGP's refusal of
+# GnuPG's padded Ed25519 seed fails with its "rPGP now reads" message, the
+# test job says so in an output, and publish adds a line to the draft pull
+# request and comments on issue #16, so the owner hears of it.
+#
 # The branch is pushed and the pull request opened with the release bot's
 # GitHub App token, so the pull_request event starts CI on it (README,
 # "Release bot"). A merge made with GITHUB_TOKEN triggers no workflow:
@@ -105,6 +110,7 @@ jobs:
       contents: read
     outputs:
       passed: ${{ steps.upgrade.outputs.passed }}
+      rpgp901: ${{ steps.upgrade.outputs.rpgp901 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,19 +131,38 @@ jobs:
         run: cargo install cargo-deny --locked --version 0.20.2
 
       # Exit 0: every check passed; 1: a check failed (draft pull request);
-      # 2: could not upgrade (the job fails).
+      # 2: could not upgrade (the job fails). rpgp901=true only if the issue
+      # #16 test failed on its "rPGP now reads" assertion.
       - name: Upgrade and check
         id: upgrade
         env:
           VERSION: ${{ needs.check.outputs.version }}
+          PYTHONUNBUFFERED: "1"
         run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/upgrade.log"
           status=0
-          python3 scripts/upgrade_rpgp.py "$VERSION" || status=$?
+          python3 scripts/upgrade_rpgp.py "$VERSION" 2>&1 | tee "$log" || status=$?
           if [ "$status" -ge 2 ]; then
             exit "$status"
           fi
           cat "build/rpgp-upgrade-$VERSION.md" >> "$GITHUB_STEP_SUMMARY"
           echo "passed=$([ "$status" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # The library's silent panic hook (src/lib.rs) hides assertion
+          # messages once an FFI test has run in the same binary: run the
+          # failed test again alone, where its message is printed.
+          rpgp901=false
+          test=a_gnupg_key_whose_seed_begins_with_zero_is_refused_until_protected
+          if grep -qxF "test $test ... FAILED" "$log"; then
+            rerun="$RUNNER_TEMP/rpgp901.log"
+            (cd rust && cargo test --locked --offline --test engine -- --exact "$test") > "$rerun" 2>&1 || true
+            cat "$rerun"
+            if grep -qF "failed: rPGP now reads GnuPG's padded seed (rpgp/rpgp#901)" "$rerun"; then
+              rpgp901=true
+              echo "**rPGP $VERSION reads GnuPG's padded Ed25519 seed (rpgp/rpgp#901)**: the issue #16 test failed as intended." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "rpgp901=$rpgp901" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Open the pull request, merge when green
@@ -150,6 +175,7 @@ jobs:
       contents: write       # merge
       pull-requests: write  # merge the pull request
       actions: write        # dispatch the release (and read CI runs)
+      issues: write         # comment on issue #16 (rpgp/rpgp#901)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,6 +225,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.check.outputs.version }}
           PASSED: ${{ needs.test.outputs.passed }}
+          RPGP901: ${{ needs.test.outputs.rpgp901 }}
           SETTLED: ${{ steps.update.outputs.settled }}
           BASE: ${{ github.event.repository.default_branch }}
         run: |
@@ -232,16 +259,24 @@ jobs:
           else
             outcome="every check passed"
           fi
+          if [ "$RPGP901" = "true" ]; then
+            fixed="**rPGP $VERSION reads GnuPG's padded Ed25519 seed (rpgp/rpgp#901)**: the issue #16 test failed as intended. Update that test, DreaMail's import hint (C-443) and close #16."
+            printf '\n%s\n' "$fixed" >> "$report"
+          fi
           {
             echo
             echo "---"
             echo "Tests, clippy, licences and advisories ran in the read-only test job; $outcome: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Opened by the Upgrade rPGP workflow."
           } >> "$report"
           if [ "$SETTLED" != "true" ] || [ "$PASSED" != "true" ]; then
-            GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" --draft \
-              --title "Upgrade rPGP to $VERSION" --body-file "$report"
+            pr=$(GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" --draft \
+              --title "Upgrade rPGP to $VERSION" --body-file "$report")
             unset BOT_TOKEN
             echo "Draft pull request, left for a person: $outcome." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$RPGP901" = "true" ]; then
+              gh issue comment 16 --body "$fixed Draft pull request: $pr"
+              echo "$fixed Commented on #16." >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
           pr=$(GH_TOKEN=$BOT_TOKEN gh pr create --base "$BASE" --head "$branch" \
