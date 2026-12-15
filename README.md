@@ -60,7 +60,8 @@ rPGP leaves to the application.
   names.
 - Expiry comes from the newest self-signature already made: direct-key for
   v6, direct-key or unrevoked-user self-signatures for v4. Equal-time primary
-  expiry conflicts choose the earliest finite expiry.
+  expiry conflicts choose the earliest finite expiry. Within one signature,
+  the last hashed expiration subpacket counts (rPGP since 0.22; RFC 9580).
 - A v6 key without a current, verified direct-key self-signature is `broken`;
   stripping that signature cannot remove its expiry. Revoked keys stay revoked.
 

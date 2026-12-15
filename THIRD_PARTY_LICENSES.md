@@ -67,7 +67,7 @@ texts the crates ship, each printed once. Do not edit by hand.
 | funty | 2.0.0 | MIT |
 | generic-array | 0.14.7 | MIT |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
-| getset | 0.1.8 | MIT |
+| getset | 0.1.7 | MIT |
 | ghash | 0.5.1 | Apache-2.0 OR MIT |
 | group | 0.13.0 | MIT/Apache-2.0 |
 | heck | 0.5.0 | MIT OR Apache-2.0 |
@@ -3563,7 +3563,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-Used by: getset 0.1.8 (LICENSE)
+Used by: getset 0.1.7 (LICENSE)
 
 ```text
 MIT License

@@ -131,7 +131,7 @@ def young_or_new_crates(old: str, new: str) -> list[str]:
     for name in sorted(after):
         if name not in before:
             problems.append(f"`{name}` is a new crate")
-            continue
+        # A new crate's age is checked too, so the report shows both.
         for version in sorted(after[name] - before.get(name, set())):
             time.sleep(1)  # crates.io asks automated clients for one request a second
             info = crates_io(f"/{name}/{version}").get("version") or {}

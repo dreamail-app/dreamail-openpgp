@@ -228,6 +228,10 @@ without running its KDF. The component limit bounds the number of derivations.
 Up to 0.21.1, rPGP parsed usage 255 as usage 254, and such keys then failed
 to unlock on the SHA-1 checksum. Since 0.22 rPGP tells the two apart, and
 usage 255 is refused here before any unlock (`policy_violation`).
+Decryption is not re-protection: it unlocks the user's own secret keys with
+rPGP, which since 0.22 also unlocks usage-255 keys and legacy-CFB keys whose
+cipher key is not 128 bits (they used to fail as a wrong passphrase). Such
+keys still never sign outbound or pass re-protection.
 
 An unlock/integrity failure reports `bad_passphrase`; no weaker fallback is
 attempted. Plain secret parameters stay local and use rPGP's zeroizing types.
