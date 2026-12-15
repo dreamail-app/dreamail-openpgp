@@ -314,7 +314,7 @@ def main(argv: list[str]) -> int:
                   + ("" if not supply else ": " + "; ".join(supply)), not supply)
     results = [supply_row] if no_checks else [
         supply_row,
-        check("tests", ["cargo", "test", "--locked", "--offline"]),
+        check("tests", ["cargo", "test", "--locked", "--offline", "--no-fail-fast"]),
         check("clippy", ["cargo", "clippy", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"]),
         check("licences", [sys.executable, str(ROOT / "scripts" / "third_party_licenses.py"), "--check"]),
     ]

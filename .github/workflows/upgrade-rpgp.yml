@@ -152,7 +152,8 @@ jobs:
           rpgp901=false
           test=a_gnupg_key_whose_seed_begins_with_zero_is_refused_until_protected
           section=$(sed -n "/^---- $test stdout ----\$/,/^\(---- \|failures:\$\)/p" "$log")
-          if grep -qF "failed: rPGP now reads GnuPG's padded seed (rpgp/rpgp#901)" <<< "$section" \
+          if [ "$status" -ne 0 ] \
+              && grep -qF "failed: rPGP now reads GnuPG's padded seed (rpgp/rpgp#901)" <<< "$section" \
               && grep -qxF "  left: Ok(())" <<< "$section"; then
             rpgp901=true
           fi
