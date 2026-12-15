@@ -845,8 +845,10 @@ pub fn decrypt(
     .map_err(|e| content_error(&e, false))?;
     let addressed = recipients(&parsed, &secrets)?;
 
+    // Keys under malleable or legacy CFB never reach rPGP's unlock.
+    let usable: Vec<SignedSecretKey> = secrets.iter().filter(|k| !weak_protection(k)).cloned().collect();
     let password = Password::from(passphrase);
-    let ring = decryption_ring(&secrets, &password);
+    let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
         .map_err(|e| map_decrypt_error(e, addressed))?;
@@ -1034,6 +1036,18 @@ impl Read for Budget<'_> {
     }
 }
 
+/// A secret key with any component under S2K usage 255 (malleable CFB, a
+/// two-octet checksum and no integrity) or legacy CFB (no S2K, no
+/// integrity). rPGP unlocks both since 0.22; decryption refuses them, as
+/// signing and re-protection do, so a tampered key file is never used.
+fn weak_protection(key: &SignedSecretKey) -> bool {
+    std::iter::once(key.primary_key.secret_params())
+        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()))
+        .any(|params| matches!(params, pgp::types::SecretParams::Encrypted(e)
+            if matches!(e.string_to_key_params(),
+                        pgp::types::S2kParams::MalleableCfb { .. } | pgp::types::S2kParams::LegacyCfb { .. })))
+}
+
 fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
     TheRing {
         secret_keys: secrets.iter().collect(),
@@ -1073,27 +1087,33 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey]) -> Result<Reci
     if esk.len() > MAX_SESSION_KEYS {
         return Err(EngineError::Malformed);
     }
-    let mut found = Recipients { addressed: false, locked: false, refused: false,
+    let mut found = Recipients { addressed: false, locked: false, refused: false, weak: false,
                                  gnupg_aead: matches!(edata, Edata::GnupgAeadData { .. }) };
     for pkesk in esk.iter().filter_map(|e| match e {
         Esk::PublicKeyEncryptedSessionKey(p) => Some(p),
         Esk::SymKeyEncryptedSessionKey(_) => None,
     }) {
         for key in secrets {
+            let weak = weak_protection(key);
             if pkesk.match_identity(&key.primary_key) {
-                found.note(refused_algorithm(key.primary_key.algorithm()),
+                found.note(refused_algorithm(key.primary_key.algorithm()), weak,
                            key.primary_key.secret_params().is_encrypted());
             }
             for sub in &key.secret_subkeys {
                 if pkesk.match_identity(&sub.key) {
-                    found.note(refused_algorithm(sub.key.algorithm()),
+                    found.note(refused_algorithm(sub.key.algorithm()), weak,
                                sub.key.secret_params().is_encrypted());
                 }
             }
         }
     }
-    if found.refused && !found.addressed {
-        return Err(EngineError::Unsupported);
+    if !found.addressed {
+        if found.refused {
+            return Err(EngineError::Unsupported);
+        }
+        if found.weak {
+            return Err(EngineError::PolicyViolation);
+        }
     }
     Ok(found)
 }
@@ -1106,14 +1126,19 @@ struct Recipients {
     locked: bool,
     /// One of our keys is a recipient, but only through a refused algorithm.
     refused: bool,
+    /// One of our keys is a recipient, but it is under malleable or legacy
+    /// CFB protection (`weak_protection`), which decryption refuses.
+    weak: bool,
     /// The container is GnuPG's OCB packet (type 20), not SEIPD.
     gnupg_aead: bool,
 }
 
 impl Recipients {
-    fn note(&mut self, refused: bool, locked: bool) {
+    fn note(&mut self, refused: bool, weak: bool, locked: bool) {
         if refused {
             self.refused = true;
+        } else if weak {
+            self.weak = true;
         } else {
             self.addressed = true;
             self.locked |= locked;

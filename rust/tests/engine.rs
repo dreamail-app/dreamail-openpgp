@@ -625,6 +625,57 @@ fn decrypt_errors() {
     assert_eq!(right.plaintext.as_slice(), b"secret");
 }
 
+/// Secret keys under S2K usage 255 (malleable CFB) or legacy CFB never
+/// unlock for decryption: `policy_violation`, whatever the passphrase, and
+/// they do not stop another key from decrypting. rPGP cannot make such
+/// keys, so a usage-254 key is relabelled; the refusal comes before unlock.
+#[test]
+fn malleable_and_legacy_cfb_keys_do_not_decrypt() {
+    use pgp::packet::{SecretKey, SecretSubkey};
+    use pgp::types::{EncryptedSecretParams, S2kParams, SecretParams, StringToKey};
+    let pw = Password::from("correct horse");
+    let mut bob = generate("Bob <bob@example.net>", None);
+    let cfb = S2kParams::Cfb {
+        sym_alg: SymmetricKeyAlgorithm::AES256,
+        s2k: StringToKey::IteratedAndSalted { hash_alg: HashAlgorithm::Sha256, salt: [1; 8], count: 96 },
+        iv: vec![2; 16].into(),
+    };
+    bob.primary_key.set_password_with_s2k(&pw, cfb.clone()).unwrap();
+    for sub in &mut bob.secret_subkeys {
+        sub.key.set_password_with_s2k(&pw, cfb.clone()).unwrap();
+    }
+    let msg = encrypt(&bob, None, true, b"secret");
+    let ok = engine::decrypt(&msg, &secret_armor(&bob), b"correct horse", b"", now()).unwrap();
+    assert_eq!(ok.plaintext.as_slice(), b"secret", "usage 254 decrypts");
+
+    let relabel = |params: &SecretParams, malleable: bool| {
+        let SecretParams::Encrypted(e) = params else { panic!("protected") };
+        let S2kParams::Cfb { sym_alg, s2k, iv } = e.string_to_key_params().clone() else { panic!("CFB") };
+        let weak = if malleable { S2kParams::MalleableCfb { sym_alg, s2k, iv } }
+                   else { S2kParams::LegacyCfb { sym_alg, iv } };
+        SecretParams::Encrypted(EncryptedSecretParams::new(e.data().to_vec().into(), weak))
+    };
+    let eve = generate("Eve <eve@example.net>", None);
+    let to_eve = encrypt(&eve, None, true, b"for eve");
+    for malleable in [true, false] {
+        let mut key = bob.clone();
+        key.primary_key = SecretKey::new(key.primary_key.public_key().clone(),
+                                         relabel(key.primary_key.secret_params(), malleable)).unwrap();
+        for sub in &mut key.secret_subkeys {
+            sub.key = SecretSubkey::new(sub.key.public_key().clone(),
+                                        relabel(sub.key.secret_params(), malleable)).unwrap();
+        }
+        let armored = secret_armor(&key);
+        for pw in [&b"correct horse"[..], b"wrong", b""] {
+            assert_eq!(engine::decrypt(&msg, &armored, pw, b"", now()).map(|_| ()),
+                       Err(EngineError::PolicyViolation), "malleable={malleable}");
+        }
+        let both = [armored.clone(), secret_armor(&eve)].concat();
+        let ok = engine::decrypt(&to_eve, &both, b"", b"", now()).unwrap();
+        assert_eq!(ok.plaintext.as_slice(), b"for eve", "malleable={malleable}");
+    }
+}
+
 /// A modified MDC (SEIPD v1) or AEAD tag (v2): an integrity failure, no plaintext.
 #[test]
 fn tampered_ciphertext_is_an_integrity_failure() {
