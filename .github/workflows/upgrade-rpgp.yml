@@ -132,12 +132,12 @@ jobs:
 
       # Exit 0: every check passed; 1: a check failed (draft pull request);
       # 2: could not upgrade (the job fails). rpgp901=true only if the issue
-      # #16 test failed on its "rPGP now reads" assertion.
+      # #16 test failed on its "rPGP now reads" assertion because rPGP read
+      # the key (Ok), not because the error changed.
       - name: Upgrade and check
         id: upgrade
         env:
           VERSION: ${{ needs.check.outputs.version }}
-          PYTHONUNBUFFERED: "1"
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/upgrade.log"
@@ -157,9 +157,9 @@ jobs:
             rerun="$RUNNER_TEMP/rpgp901.log"
             (cd rust && cargo test --locked --offline --test engine -- --exact "$test") > "$rerun" 2>&1 || true
             cat "$rerun"
-            if grep -qF "failed: rPGP now reads GnuPG's padded seed (rpgp/rpgp#901)" "$rerun"; then
+            if grep -qF "failed: rPGP now reads GnuPG's padded seed (rpgp/rpgp#901)" "$rerun" \
+                && grep -qxF "  left: Ok(())" "$rerun"; then
               rpgp901=true
-              echo "**rPGP $VERSION reads GnuPG's padded Ed25519 seed (rpgp/rpgp#901)**: the issue #16 test failed as intended." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           echo "rpgp901=$rpgp901" >> "$GITHUB_OUTPUT"
