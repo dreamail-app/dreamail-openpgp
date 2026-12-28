@@ -29,16 +29,16 @@ No ready-made Swift or Objective-C library is adequate (survey of 25 November
 
 rPGP is MIT or Apache-2.0, implements RFC 9580 and 4880, and has been audited
 (Radically Open Security 2024, ETH 2024, Include Security 2019; see its
-[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/a5988a8823f5263ed1208eb082b297de82066f32/docs/SECURITY_STATUS.md)).
+[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/a9380e72c23a8f0285d5a22c1348ce96c2e5db49/docs/SECURITY_STATUS.md)).
 
 ## What is pinned
 
 | | |
 |---|---|
-| rPGP | crate `pgp` `=0.22.1` (crates.io, 11 December 2026), MIT OR Apache-2.0 |
-| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `95380663707de1f3dadd9217979d0df1283ad006c78c08beddd926908c0916d6` |
-| rPGP git tag `v0.22.1` | tag object `03e89bd20e766fef649c8ce406ad6e7d4c4b5290`, commit `a5988a8823f5263ed1208eb082b297de82066f32` |
-| Every other crate | `rust/Cargo.lock` (156 packages including test-only ones; 149 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
+| rPGP | crate `pgp` `=0.23.0` (crates.io, 19 December 2026), MIT OR Apache-2.0 |
+| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `6007320ccc4b3dc877c70b3e20d975ef125a3e45b00c253fa3e528895d8e30d8` |
+| rPGP git tag `v0.23.0` | tag object `c7402fa60301d73eb56f6f050e067f7502f9e8dc`, commit `a9380e72c23a8f0285d5a22c1348ce96c2e5db49` |
+| Every other crate | `rust/Cargo.lock` (155 packages including test-only ones; 149 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
 | Rust compiler | `rust/rust-toolchain.toml`: 1.97.0 |
 | Default features | off (`default-features = false`: no bzip2) |
 | GitHub Actions | pinned by full commit SHA |
