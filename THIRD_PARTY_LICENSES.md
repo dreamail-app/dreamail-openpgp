@@ -99,7 +99,7 @@ texts the crates ship, each printed once. Do not edit by hand.
 | p384 | 0.14.0 | Apache-2.0 OR MIT |
 | p521 | 0.14.1 | Apache-2.0 OR MIT |
 | password-hash | 0.6.1 | MIT OR Apache-2.0 |
-| pgp | 0.23.0 | MIT OR Apache-2.0 |
+| pgp | 0.23.1 | MIT OR Apache-2.0 |
 | phc | 0.6.1 | Apache-2.0 OR MIT |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
 | polyval | 0.7.3 | Apache-2.0 OR MIT |
@@ -558,7 +558,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-Used by: base64 0.22.1 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), curve25519-dalek-derive 0.1.1 (LICENSE-APACHE), ff 0.14.0 (LICENSE-APACHE), flate2 1.1.11 (LICENSE-APACHE), fnv 1.0.7 (LICENSE-APACHE), group 0.14.0 (LICENSE-APACHE), heck 0.5.0 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), pgp 0.23.0 (LICENSE-APACHE), rsa 0.10.0 (LICENSE-APACHE), smallvec 1.16.6 (LICENSE-APACHE), unicode-segmentation 1.13.3 (LICENSE-APACHE), unicode-xid 0.2.6 (LICENSE-APACHE)
+Used by: base64 0.22.1 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), curve25519-dalek-derive 0.1.1 (LICENSE-APACHE), ff 0.14.0 (LICENSE-APACHE), flate2 1.1.11 (LICENSE-APACHE), fnv 1.0.7 (LICENSE-APACHE), group 0.14.0 (LICENSE-APACHE), heck 0.5.0 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), pgp 0.23.1 (LICENSE-APACHE), rsa 0.10.0 (LICENSE-APACHE), smallvec 1.16.6 (LICENSE-APACHE), unicode-segmentation 1.13.3 (LICENSE-APACHE), unicode-xid 0.2.6 (LICENSE-APACHE)
 
 ```text
 Apache License
@@ -2425,7 +2425,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-Used by: curve25519-dalek-derive 0.1.1 (LICENSE-MIT), group 0.14.0 (LICENSE-MIT), itoa 1.0.19 (LICENSE-MIT), num_enum 0.7.6 (LICENSE-MIT), num_enum_derive 0.7.6 (LICENSE-MIT), pgp 0.23.0 (LICENSE-MIT), proc-macro2 1.0.107 (LICENSE-MIT), quote 1.0.47 (LICENSE-MIT), replace_with 0.1.8 (LICENSE-MIT.txt), rsa 0.10.0 (LICENSE-MIT), rustversion 1.0.23 (LICENSE-MIT), serde 1.0.229 (LICENSE-MIT), serde_core 1.0.229 (LICENSE-MIT), serde_derive 1.0.229 (LICENSE-MIT), serde_json 1.0.157 (LICENSE-MIT), syn 2.0.119 (LICENSE-MIT), syn 3.0.10 (LICENSE-MIT), thiserror 2.0.21 (LICENSE-MIT), thiserror-impl 2.0.21 (LICENSE-MIT), unicode-ident 1.0.27 (LICENSE-MIT), zmij 1.0.23 (LICENSE-MIT)
+Used by: curve25519-dalek-derive 0.1.1 (LICENSE-MIT), group 0.14.0 (LICENSE-MIT), itoa 1.0.19 (LICENSE-MIT), num_enum 0.7.6 (LICENSE-MIT), num_enum_derive 0.7.6 (LICENSE-MIT), pgp 0.23.1 (LICENSE-MIT), proc-macro2 1.0.107 (LICENSE-MIT), quote 1.0.47 (LICENSE-MIT), replace_with 0.1.8 (LICENSE-MIT.txt), rsa 0.10.0 (LICENSE-MIT), rustversion 1.0.23 (LICENSE-MIT), serde 1.0.229 (LICENSE-MIT), serde_core 1.0.229 (LICENSE-MIT), serde_derive 1.0.229 (LICENSE-MIT), serde_json 1.0.157 (LICENSE-MIT), syn 2.0.119 (LICENSE-MIT), syn 3.0.10 (LICENSE-MIT), thiserror 2.0.21 (LICENSE-MIT), thiserror-impl 2.0.21 (LICENSE-MIT), unicode-ident 1.0.27 (LICENSE-MIT), zmij 1.0.23 (LICENSE-MIT)
 
 ```text
 Permission is hereby granted, free of charge, to any

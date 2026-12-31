@@ -29,15 +29,15 @@ No ready-made Swift or Objective-C library is adequate (survey of 25 November
 
 rPGP is MIT or Apache-2.0, implements RFC 9580 and 4880, and has been audited
 (Radically Open Security 2024, ETH 2024, Include Security 2019; see its
-[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/a9380e72c23a8f0285d5a22c1348ce96c2e5db49/docs/SECURITY_STATUS.md)).
+[SECURITY_STATUS](https://github.com/rpgp/rpgp/blob/f6819bde31dea3c9403cbe5d947231959e2d397e/docs/SECURITY_STATUS.md)).
 
 ## What is pinned
 
 | | |
 |---|---|
-| rPGP | crate `pgp` `=0.23.0` (crates.io, 19 December 2026), MIT OR Apache-2.0 |
-| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `6007320ccc4b3dc877c70b3e20d975ef125a3e45b00c253fa3e528895d8e30d8` |
-| rPGP git tag `v0.23.0` | tag object `c7402fa60301d73eb56f6f050e067f7502f9e8dc`, commit `a9380e72c23a8f0285d5a22c1348ce96c2e5db49` |
+| rPGP | crate `pgp` `=0.23.1` (crates.io, 23 December 2026), MIT OR Apache-2.0 |
+| rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `bfe99cbd046dbb31eb57db08d7a7d39d1ee47b7aa7fcb585b4820b3c7d855d39` |
+| rPGP git tag `v0.23.1` | tag object `803fa1835a8f6ec46b34ed88403693220ec10187`, commit `f6819bde31dea3c9403cbe5d947231959e2d397e` |
 | Every other crate | `rust/Cargo.lock` (149 packages including test-only ones; 144 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
 | Rust compiler | `rust/rust-toolchain.toml`: 1.97.0 |
 | Default features | off (`default-features = false`: no bzip2) |
@@ -87,7 +87,7 @@ rPGP leaves to the application.
   only to such keys are not decrypted). rPGP implements them with
   `ed448-goldilocks` and `x448` (pre-releases), whose READMEs say they have
   not been audited or reviewed. They are mandatory dependencies of rPGP
-  0.23.0: no feature flag removes them from the build, so the refusal is
+  0.23.1: no feature flag removes them from the build, so the refusal is
   policy only. Reversible decision of the owner.
 - Brainpool P-256 and P-384 keys (rPGP since 0.23) verify and decrypt;
   outbound operations refuse them (`docs/OUTBOUND.md`).
