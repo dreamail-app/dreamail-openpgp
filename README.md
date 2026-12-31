@@ -82,9 +82,11 @@ rPGP leaves to the application.
   still carry SHA-1 self-signatures, and rPGP checks them with
   collision-detecting SHA-1 (`sha1-checked`).
 - On ECDSA keys the hash must be at least as long as the curve, 512 bits for
-  P-521 (RFC 9580; enforced by rPGP since 0.23). A data signature
-  with a shorter one is `unsupported`; a self-signature, SHA-1 included, does
-  not verify and makes the key `broken`.
+  P-521 (RFC 9580; enforced by rPGP since 0.23). A shorter one,
+  SHA-1 included, does not verify. A data signature, by a key that is not
+  broken, is then `unsupported`; a user ID or direct-key self-signature makes
+  the key `broken`; a subkey binding does not count, and neither does a
+  revocation: the key stays unrevoked.
 
 **Algorithms**
 - Ed448 and X448 are refused (`unsupported`; keys are not imported, messages
@@ -104,7 +106,11 @@ rPGP leaves to the application.
   if the message is only for such keys, `policy_violation`, whatever the
   passphrase. Other keys still decrypt. GnuPG's gnu-dummy stub
   for an offline primary key (`--export-secret-subkeys`) is no protection
-  and does not count.
+  and does not count; a message only for a stub is `no_secret_key`.
+- A message to anonymous recipients (GnuPG's `--hidden-recipient`) is tried
+  with every key. If none of ours opens it, it is `passphrase_required` while
+  one of them stays locked, then `no_secret_key`, or `policy_violation` if one
+  of them was left out as above.
 - A failed MDC (SEIPD v1, checked before any plaintext is released) or AEAD
   tag (SEIPD v2, GnuPG OCB) is `not_integrity_protected` too.
 - GnuPG's OCB Encrypted Data packet (type 20, LibrePGP), which GnuPG 2.4

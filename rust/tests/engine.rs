@@ -432,6 +432,18 @@ fn an_ecdsa_hash_shorter_than_the_curve_is_refused() {
         let altered = engine::verify_detached(b"altered", &sig, &public_armor(&key), now()).unwrap();
         assert_eq!(altered, [if good { SignatureResult::Bad } else { SignatureResult::Unsupported }], "{hash:?}");
 
+        // A revocation counts only if it verifies.
+        let mut revoked = key.to_public_key();
+        let mut config = SignatureConfig::from_key(&mut rng(), &key.primary_key, SignatureType::KeyRevocation).unwrap();
+        config.hash_alg = hash;
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(ts(0))).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(key.primary_key.fingerprint())).unwrap()];
+        revoked.details.revocation_signatures.push(
+            config.sign_key(&ShortHash(&key.primary_key), &Password::empty(), &revoked.primary_key).unwrap());
+        assert_eq!(engine::inspect_keys(&armor_public(&revoked), now()).unwrap()[0].validity,
+                   if good { Validity::Revoked } else { Validity::Valid }, "{hash:?}");
+
         let mut cert = key.to_public_key();
         let user = &mut cert.details.users[0];
         let mut config = user.signatures[0].config().unwrap().clone();
@@ -441,6 +453,25 @@ fn an_ecdsa_hash_shorter_than_the_curve_is_refused() {
         assert_eq!(engine::inspect_keys(&armor_public(&cert), now()).unwrap()[0].validity,
                    if good { Validity::Valid } else { Validity::Broken }, "{hash:?}");
     }
+}
+
+/// Naming a second key, unauthenticated, whose curve needs a longer hash
+/// does not soften the verdict on altered data.
+#[test]
+fn a_failed_signature_naming_a_longer_curve_stays_bad() {
+    let alice = generate("Alice <alice@example.org>", None);
+    let bob = make(Spec { uid: "Bob <bob@example.net>", primary: KeyType::ECDSA(ECCCurve::P384),
+                          hash: HashAlgorithm::Sha384, ..Default::default() });
+    let certs = [public_armor(&alice), public_armor(&bob)].concat();
+    let data = b"payload";
+    let base = DetachedSignature::sign_binary_data(&mut rng(), &alice.primary_key, &Password::empty(),
+                                                   HashAlgorithm::Sha256, &data[..]).unwrap();
+    let mut config = base.signature.config().unwrap().clone();
+    config.unhashed_subpackets.push(
+        Subpacket::regular(SubpacketData::IssuerFingerprint(bob.primary_key.fingerprint())).unwrap());
+    let sig = armor_sig(config.sign(&alice.primary_key, &Password::empty(), &data[..]).unwrap());
+    assert!(good_signer(&engine::verify_detached(data, &sig, &certs, now()).unwrap()));
+    assert_eq!(engine::verify_detached(b"altered", &sig, &certs, now()).unwrap(), vec![SignatureResult::Bad]);
 }
 
 #[test]
@@ -697,6 +728,32 @@ fn decrypt_errors() {
     assert_eq!(right.plaintext.as_slice(), b"secret");
 }
 
+/// A message to an anonymous recipient (wildcard key ID).
+fn hidden_for(to: &SignedSecretKey) -> Vec<u8> {
+    let mut rng = rng();
+    let mut builder = MessageBuilder::from_bytes("", &b"hidden"[..])
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    builder.encrypt_to_key_anonymous(&mut rng, &to.to_public_key().public_subkeys[0]).unwrap();
+    builder.to_vec(&mut rng).unwrap()
+}
+
+/// An anonymous recipient matches every key. If it is somebody else, the
+/// message is not for us: neither a wrong passphrase nor a damaged message.
+#[test]
+fn an_anonymous_recipient_that_is_not_us_is_no_secret_key() {
+    let locked = generate("Carol <carol@example.net>", Some("pw"));
+    let open = generate("Bob <bob@example.net>", None);
+    let ours = hidden_for(&locked);
+    assert_eq!(engine::decrypt(&ours, &secret_armor(&locked), b"pw", b"", now()).unwrap().plaintext.as_slice(),
+               b"hidden");
+    let other = hidden_for(&generate("Eve <eve@example.net>", None));
+    for (key, pw, verdict) in [(&locked, "pw", EngineError::NoSecretKey), (&open, "", EngineError::NoSecretKey),
+                               (&locked, "wrong", EngineError::PassphraseRequired)] {
+        assert_eq!(engine::decrypt(&other, &secret_armor(key), pw.as_bytes(), b"", now()).map(|_| ()),
+                   Err(verdict), "passphrase {pw:?}");
+    }
+}
+
 /// Secret keys under S2K usage 255 (malleable CFB) or legacy CFB never
 /// unlock for decryption: `policy_violation`, whatever the passphrase, and
 /// they do not stop another key from decrypting. rPGP cannot make such
@@ -756,6 +813,10 @@ fn malleable_and_legacy_cfb_keys_do_not_decrypt() {
         assert_eq!(engine::decrypt(&to_both, &keys, b"wrong", b"", now()).map(|_| ()),
                    Err(EngineError::PassphraseRequired), "malleable={malleable}");
 
+        // An anonymous recipient that may be the weak key: still a refusal.
+        assert_eq!(engine::decrypt(&hidden_for(&key), &keys, b"carol", b"", now()).map(|_| ()),
+                   Err(EngineError::PolicyViolation), "malleable={malleable}");
+
         // Only a component the message is for counts: a weak primary (not an
         // encryption key) does not stop a good encryption subkey.
         let mut mixed = bob.clone();
@@ -778,6 +839,19 @@ fn gnupg_subkeys_only_export_decrypts() {
     let msg = gpg.encrypt("bob@example.net", &[], text);
     let out = engine::decrypt(&msg, &subkeys_only, b"", b"", now()).unwrap();
     assert_eq!(out.plaintext.as_slice(), text);
+
+    // No passphrase opens a stub, so none is asked for: neither for an
+    // anonymous recipient that is somebody else, nor for a stub subkey.
+    let other = hidden_for(&generate("Eve <eve@example.net>", None));
+    assert_eq!(engine::decrypt(&other, &subkeys_only, b"", b"", now()).map(|_| ()),
+               Err(EngineError::NoSecretKey));
+    let (mut key, _) = <SignedSecretKey as pgp::composed::Deserializable>::from_armor_single(&subkeys_only[..]).unwrap();
+    let stub = key.primary_key.secret_params().clone();
+    for sub in &mut key.secret_subkeys {
+        sub.key = pgp::packet::SecretSubkey::new(sub.key.public_key().clone(), stub.clone()).unwrap();
+    }
+    assert_eq!(engine::decrypt(&msg, &secret_armor(&key), b"", b"", now()).map(|_| ()),
+               Err(EngineError::NoSecretKey));
 }
 
 /// A modified MDC (SEIPD v1) or AEAD tag (v2): an integrity failure, no plaintext.
