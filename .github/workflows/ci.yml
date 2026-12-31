@@ -63,7 +63,7 @@ jobs:
         run: cargo clippy --locked --offline --all-targets -- -D warnings
 
       # THIRD_PARTY_LICENSES.md must match Cargo.lock, and every linked crate
-      # must have a licence text (or be acknowledged in licenses/README.md).
+      # must have a licence text.
       - name: Check third-party licences
         run: python3 ../scripts/third_party_licenses.py --check
 

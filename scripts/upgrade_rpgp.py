@@ -358,8 +358,8 @@ def main(argv: list[str]) -> int:
         "- [ ] rPGP changelog: API changes, security fixes, new or removed dependencies",
         "- [ ] `rust/src/engine.rs` policy still holds (algorithms, hashes, validity, limits, "
         "error mapping: typed vs untyped errors, `enable_gnupg_aead`)",
-        "- [ ] `cx448` still mandatory? Ed448/X448 refusal unchanged",
-        "- [ ] `rust/deny.toml` ignores still needed (rsa, crypto-bigint); README known limits",
+        "- [ ] `ed448-goldilocks` and `x448` still mandatory and unaudited? Ed448/X448 refusal unchanged",
+        "- [ ] `rust/deny.toml` ignores still needed, if any; README known limits",
         "- [ ] new crates: licence files, licences/README.md if supplied from upstream",
         "- [ ] SECURITY_STATUS at the new commit: audits unchanged",
         "",

@@ -28,7 +28,7 @@ use pgp::composed::{
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::errors::Error as PgpError;
-use pgp::packet::{PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::packet::{PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey, Signature, SignatureType};
 use pgp::types::{KeyDetails, Password, Tag, VerifyingKey};
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -80,7 +80,7 @@ pub enum Validity {
     /// ID is bound: nothing in it can be trusted.
     Broken,
     /// An algorithm this engine refuses (Ed448, X448: rPGP implements them
-    /// with the unaudited `cx448` crate).
+    /// with the unaudited `ed448-goldilocks` and `x448` crates).
     Unsupported,
 }
 
@@ -109,7 +109,8 @@ pub enum SignatureResult {
     /// Good maths, but the key is expired or revoked, the signing subkey is
     /// expired or revoked, or the signature itself has expired.
     KeyNotValid { signer: KeySummary },
-    /// A rejected hash (MD5, RIPEMD-160, SHA-1) or algorithm (Ed448).
+    /// A rejected hash (MD5, RIPEMD-160, SHA-1, or on an ECDSA key one
+    /// shorter than the curve) or algorithm (Ed448).
     Unsupported,
 }
 
@@ -173,7 +174,9 @@ fn secs(t: pgp::types::Timestamp) -> u64 {
 /// near-practical collisions). Self-signatures and bindings: MD5 and
 /// RIPEMD-160 are refused, SHA-1 is accepted, because many long-lived keys
 /// still carry SHA-1 self-signatures and rPGP checks them with
-/// collision-detecting SHA-1 (`sha1-checked`).
+/// collision-detecting SHA-1 (`sha1-checked`). On ECDSA keys rPGP itself
+/// (since 0.23) also requires a hash as long as the curve; a data signature
+/// with a shorter one is refused too (`hash_too_short`).
 fn data_hash_ok(sig: &Signature) -> bool {
     !matches!(sig.hash_alg(), None | Some(HashAlgorithm::Md5 | HashAlgorithm::Ripemd160 | HashAlgorithm::Sha1))
 }
@@ -395,6 +398,19 @@ impl<'a> SigningKey<'a> {
             SigningKey::Primary(k) => k.algorithm(),
             SigningKey::Subkey(k) => k.algorithm(),
         }
+    }
+
+    /// An ECDSA key, and a hash shorter than its curve (512 bits for P-521):
+    /// rPGP refuses the pair (RFC 9580 §5.2.3.2), with the untyped error it
+    /// gives a signature that does not match.
+    fn hash_too_short(self, sig: &Signature) -> bool {
+        let params = match self {
+            SigningKey::Primary(k) => k.public_params(),
+            SigningKey::Subkey(k) => k.public_params(),
+        };
+        let pgp::types::PublicParams::ECDSA(p) = params else { return false };
+        let digest = sig.hash_alg().and_then(HashAlgorithm::digest_size);
+        matches!((digest, p.field_size()), (Some(digest), Some(field)) if digest < field.min(64))
     }
 }
 
@@ -633,7 +649,8 @@ fn issuer_label(sig: &Signature) -> String {
 
 /// One signature against every certificate given.
 ///
-/// Order of checks: hash, issuer, maths, then time and standing. A
+/// Order of checks: hash (its length for an ECDSA key once the issuer is
+/// known), issuer, maths, then time and standing. A
 /// signature that verifies is reported against the key's standing; one
 /// created before its key existed or beyond the clock skew is `Bad`; an
 /// expired signature, or one by an unusable key, is `KeyNotValid`.
@@ -652,6 +669,7 @@ fn check_signature(
     // compete, and the caller's order (its current copy first) decides.
     let Some(issuers) = Issuers::of(sig) else { return SignatureResult::Bad };
     let mut issuer_known = false;
+    let mut hash_too_short = false;
     // Each attempt hashes the whole signed data: a signature naming many
     // keys must not multiply that. Two copies of one key cost two.
     let mut attempts = 0;
@@ -671,6 +689,10 @@ fn check_signature(
             continue;
         }
         for candidate in candidates {
+            if candidate.key.hash_too_short(sig) {
+                hash_too_short = true;
+                continue;
+            }
             attempts += 1;
             if attempts > MAX_VERIFY_ATTEMPTS {
                 return SignatureResult::Bad;
@@ -680,7 +702,10 @@ fn check_signature(
             }
         }
     }
-    if issuer_known {
+    // Maths that was tried and failed is not hidden by another named key.
+    if hash_too_short && attempts == 0 {
+        SignatureResult::Unsupported
+    } else if issuer_known {
         SignatureResult::Bad
     } else {
         SignatureResult::UnknownKey { key_id: issuer_label(sig) }
@@ -846,14 +871,19 @@ pub fn decrypt(
     let (addressed, excluded) = recipients(&parsed, &secrets)?;
 
     // A key whose addressed component is under malleable or legacy CFB never
-    // reaches rPGP's unlock.
+    // reaches rPGP's unlock, and neither does a subkey on a refused algorithm:
+    // an anonymous recipient would match it through any other component.
     let usable: Vec<SignedSecretKey> = secrets.iter().zip(&excluded)
-        .filter(|(_, out)| !**out).map(|(k, _)| k.clone()).collect();
+        .filter(|(_, out)| !**out).map(|(k, _)| {
+            let mut key = k.clone();
+            key.secret_subkeys.retain(|sub| !refused_algorithm(sub.key.algorithm()));
+            key
+        }).collect();
     let password = Password::from(passphrase);
     let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
-        .map_err(|e| map_decrypt_error(e, addressed))?;
+        .map_err(|e| map_decrypt_error(e, &addressed, &password))?;
     // Compressed, or signed-then-compressed, possibly nested a few times.
     // rPGP reports failures seen while it parses our layers' trailing data
     // only as "unexpected trailing bytes", so the layers note what they were.
@@ -1041,19 +1071,23 @@ impl Read for Budget<'_> {
 /// A secret component under S2K usage 255 (malleable CFB, a two-octet
 /// checksum and no integrity) or legacy CFB (no S2K, no integrity). rPGP
 /// unlocks both since 0.22; decryption refuses them, as signing and
-/// re-protection do, so a tampered key file is never used. A private S2K
-/// type is not protection but a stub with no secret (GnuPG's gnu-dummy for
-/// an offline primary key, written as usage 255, or divert-to-card): rPGP
-/// cannot unlock it, and `--export-secret-subkeys` keys must still decrypt
-/// with their subkeys.
+/// re-protection do, so a tampered key file is never used.
+/// Check `is_stub` first: a stub can carry usage 255 too.
 fn weak_protection(params: &pgp::types::SecretParams) -> bool {
+    use pgp::types::{S2kParams, SecretParams};
+    let SecretParams::Encrypted(e) = params else { return false };
+    matches!(e.string_to_key_params(), S2kParams::MalleableCfb { .. } | S2kParams::LegacyCfb { .. })
+}
+
+/// A private S2K type is not protection but a stub with no secret (GnuPG's
+/// gnu-dummy for an offline primary key, written as usage 255, or
+/// divert-to-card). No passphrase opens it, so it counts as a key we do not
+/// have; `--export-secret-subkeys` keys must still decrypt with their subkeys.
+fn is_stub(params: &pgp::types::SecretParams) -> bool {
     use pgp::types::{S2kParams, SecretParams, StringToKey};
     let SecretParams::Encrypted(e) = params else { return false };
-    match e.string_to_key_params() {
-        S2kParams::MalleableCfb { s2k, .. } => !matches!(s2k, StringToKey::Private { .. }),
-        S2kParams::LegacyCfb { .. } => true,
-        _ => false,
-    }
+    matches!(e.string_to_key_params(), S2kParams::Cfb { s2k: StringToKey::Private { .. }, .. }
+             | S2kParams::MalleableCfb { s2k: StringToKey::Private { .. }, .. })
 }
 
 fn decryption_ring<'a>(secrets: &'a [SignedSecretKey], password: &'a Password) -> TheRing<'a> {
@@ -1083,16 +1117,16 @@ fn decryption_options() -> DecryptionOptions {
     DecryptionOptions::new().enable_gnupg_aead()
 }
 
-/// Which of our keys the message is for, and whether such a key is
-/// passphrase-protected. Refuses legacy SED (no integrity protection),
-/// too many session-key packets, and recipients we would only reach through
-/// an X448 key.
+/// Which of our keys the message is for, and which of them are
+/// passphrase-protected; stubs (`is_stub`) are not ours. Refuses legacy SED
+/// (no integrity protection), too many session-key packets, and recipients
+/// we would only reach through an X448 key.
 /// Also which of `secrets` to leave out of the key ring: those with an
 /// addressed component under weak protection (`weak_protection`). Such a
 /// key's other addressed components count as weak too, so a key is never
 /// addressed yet missing from the ring.
-fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
-              -> Result<(Recipients, Vec<bool>), EngineError> {
+fn recipients<'a>(message: &Message<'_>, secrets: &'a [SignedSecretKey])
+                  -> Result<(Recipients<'a>, Vec<bool>), EngineError> {
     let Message::Encrypted { esk, edata, .. } = message else { return Err(EngineError::Malformed) };
     if matches!(edata, Edata::SymEncryptedData { .. }) {
         return Err(EngineError::NotIntegrityProtected);
@@ -1100,35 +1134,41 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
     if esk.len() > MAX_SESSION_KEYS {
         return Err(EngineError::Malformed);
     }
-    let mut found = Recipients { addressed: false, locked: false, refused: false, weak: false,
+    let mut found = Recipients { addressed: false, named: false, locked: Vec::new(), refused: false, weak: false,
                                  gnupg_aead: matches!(edata, Edata::GnupgAeadData { .. }) };
     let pkesks: Vec<_> = esk.iter().filter_map(|e| match e {
         Esk::PublicKeyEncryptedSessionKey(p) => Some(p),
         Esk::SymKeyEncryptedSessionKey(_) => None,
     }).collect();
+    // An anonymous recipient (wildcard key ID) matches every key.
+    let named: Vec<_> = pkesks.iter().filter(|p| match p {
+        PublicKeyEncryptedSessionKey::V3 { id, .. } => !id.is_wildcard(),
+        PublicKeyEncryptedSessionKey::V6 { fingerprint, .. } => fingerprint.is_some(),
+        _ => false,
+    }).collect();
     let mut excluded = Vec::with_capacity(secrets.len());
     for key in secrets {
-        // (refused algorithm, weak protection, locked) of each addressed component.
+        // (refused algorithm, weak protection, named, locked) of each addressed component.
         let mut matched = Vec::new();
-        for pkesk in &pkesks {
-            if pkesk.match_identity(&key.primary_key) {
-                let params = key.primary_key.secret_params();
-                matched.push((refused_algorithm(key.primary_key.algorithm()),
-                              weak_protection(params), params.is_encrypted()));
-            }
-            for sub in &key.secret_subkeys {
-                if pkesk.match_identity(&sub.key) {
-                    let params = sub.key.secret_params();
-                    matched.push((refused_algorithm(sub.key.algorithm()),
-                                  weak_protection(params), params.is_encrypted()));
-                }
+        let params = key.primary_key.secret_params();
+        if !is_stub(params) && pkesks.iter().any(|p| p.match_identity(&key.primary_key)) {
+            matched.push((refused_algorithm(key.primary_key.algorithm()), weak_protection(params),
+                          named.iter().any(|p| p.match_identity(&key.primary_key)),
+                          params.is_encrypted().then_some(Locked::Primary(&key.primary_key))));
+        }
+        for sub in &key.secret_subkeys {
+            let params = sub.key.secret_params();
+            if !is_stub(params) && pkesks.iter().any(|p| p.match_identity(&sub.key)) {
+                matched.push((refused_algorithm(sub.key.algorithm()), weak_protection(params),
+                              named.iter().any(|p| p.match_identity(&sub.key)),
+                              params.is_encrypted().then_some(Locked::Subkey(&sub.key))));
             }
         }
         // A weak component is never unlocked, even on a refused algorithm:
         // rPGP tries every addressed component of every key in the ring.
-        let weak = matched.iter().any(|&(_, weak, _)| weak);
-        for (refused, _, locked) in matched {
-            found.note(refused, weak, locked);
+        let weak = matched.iter().any(|&(_, weak, ..)| weak);
+        for (refused, _, named, locked) in matched {
+            found.note(refused, weak, named, locked);
         }
         excluded.push(weak);
     }
@@ -1143,12 +1183,30 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
     Ok((found, excluded))
 }
 
-#[derive(Clone, Copy)]
-struct Recipients {
+/// An addressed component under a passphrase.
+enum Locked<'a> {
+    Primary(&'a pgp::packet::SecretKey),
+    Subkey(&'a pgp::packet::SecretSubkey),
+}
+
+impl Locked<'_> {
+    fn opens(&self, password: &Password) -> bool {
+        match self {
+            Locked::Primary(key) => key.unlock(password, |_, _| Ok(())),
+            Locked::Subkey(key) => key.unlock(password, |_, _| Ok(())),
+        }
+        .is_ok()
+    }
+}
+
+struct Recipients<'a> {
     /// One of our supported keys is a recipient.
     addressed: bool,
-    /// Such a key is passphrase-protected.
-    locked: bool,
+    /// The message names such a key; otherwise only anonymous recipients
+    /// match, and the message may be for somebody else.
+    named: bool,
+    /// Those of them that are passphrase-protected, once each.
+    locked: Vec<Locked<'a>>,
     /// One of our keys is a recipient, but only through a refused algorithm.
     refused: bool,
     /// One of our keys is a recipient, but it is under malleable or legacy
@@ -1158,26 +1216,36 @@ struct Recipients {
     gnupg_aead: bool,
 }
 
-impl Recipients {
-    fn note(&mut self, refused: bool, weak: bool, locked: bool) {
+impl<'a> Recipients<'a> {
+    fn note(&mut self, refused: bool, weak: bool, named: bool, locked: Option<Locked<'a>>) {
         if refused {
             self.refused = true;
         } else if weak {
             self.weak = true;
         } else {
             self.addressed = true;
-            self.locked |= locked;
+            self.named |= named;
+            self.locked.extend(locked);
         }
     }
 }
 
 /// rPGP reports "no usable key" (including a wrong passphrase, which leaves
 /// the key unusable) as `MissingKey`; which one it was follows from whether
-/// a recipient key is ours and locked.
-fn map_decrypt_error(error: PgpError, found: Recipients) -> EngineError {
+/// a recipient key is ours and stays locked. It says the same of a session
+/// key that does not decrypt or, since 0.23, does not fit the cipher in
+/// SEIPD v2's unauthenticated header: with the right passphrase that is
+/// damage or tampering, never a wrong passphrase. If the message names none
+/// of our keys, an anonymous recipient was not us.
+fn map_decrypt_error(error: PgpError, found: &Recipients<'_>, password: &Password) -> EngineError {
     match error {
         PgpError::MissingKey if !found.addressed => EngineError::NoSecretKey,
-        PgpError::MissingKey if found.locked => EngineError::PassphraseRequired,
+        PgpError::MissingKey if found.locked.iter().any(|key| !key.opens(password)) => {
+            EngineError::PassphraseRequired
+        }
+        PgpError::MissingKey if !found.named && found.refused => EngineError::Unsupported,
+        PgpError::MissingKey if !found.named && found.weak => EngineError::PolicyViolation,
+        PgpError::MissingKey if !found.named => EngineError::NoSecretKey,
         _ => content_error(&error, found.gnupg_aead),
     }
 }
@@ -1267,6 +1335,7 @@ mod tests {
             EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder, SubkeyParamsBuilder,
         };
         use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        use rand::{rand_core::UnwrapErr, rngs::SysRng};
         let keys: Vec<_> = ["Alice", "Bob"]
             .into_iter()
             .map(|uid| {
@@ -1285,17 +1354,17 @@ mod tests {
                         .unwrap()])
                     .build()
                     .unwrap()
-                    .generate(rand::thread_rng())
+                    .generate(&mut UnwrapErr(SysRng))
                     .unwrap()
             })
             .collect();
         let public = keys[0].to_public_key();
         let mut builder = MessageBuilder::from_bytes("", &b"secret"[..])
-            .seipd_v1(rand::thread_rng(), SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut UnwrapErr(SysRng), SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(rand::thread_rng(), &public.public_subkeys[0])
+            .encrypt_to_key(&mut UnwrapErr(SysRng), &public.public_subkeys[0])
             .unwrap();
-        let ciphertext = builder.to_vec(rand::thread_rng()).unwrap();
+        let ciphertext = builder.to_vec(&mut UnwrapErr(SysRng)).unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
         let counter = attempts.clone();
         let password = Password::from(move || {

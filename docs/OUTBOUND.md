@@ -273,10 +273,8 @@ may be RSA of 3072 bits or more (GnuPG's RSA layout), but RSA never signs
 outbound. RSA under 3072 bits and every other algorithm are refused. A
 GnuPG key does not advertise SEIPD v2, so messages that include one are
 SEIPD v1 (see the plan rules below); capabilities report `v4_encryption: true`.
-Known limit (as for X25519 before): rPGP 0.21.1 does not reject a
-low-order Curve25519 recipient point when encrypting, so a recipient who
-publishes such a key exposes that message; only that recipient's own key
-can cause it.
+rPGP (since 0.22) refuses a low-order Curve25519 recipient point: planning
+succeeds, encryption fails with `internal`.
 
 Encrypted signing keys, primary or subkey, must be protected as generated
 keys are: Argon2id with 64 MiB and 3 passes, 1 to 4 lanes, AES-256-GCM.

@@ -6,12 +6,16 @@ use dreamail_rpgp::engine::outbound::*;
 use pgp::composed::{ArmorOptions, Deserializable, SignedPublicKey, SignedSecretKey};
 use pgp::packet::SubpacketData;
 use pgp::types::Password;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PW: &[u8] = b"test-only-long-passphrase";
 pub fn now() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+}
+pub fn rng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
 }
 pub fn generated(profile: Profile, uid: &str) -> GeneratedKeyMaterial {
     generate_key(

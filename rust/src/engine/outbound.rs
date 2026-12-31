@@ -16,7 +16,7 @@ use pgp::types::{
     EddsaLegacyPublicParams, KeyVersion, PublicParams, S2kParams, SecretParams, SigningKey,
     StringToKey, Timestamp,
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng, TryRng};
 use serde::Deserialize;
 
 pub const POLICY_VERSION: u32 = 1;
@@ -146,11 +146,13 @@ fn clock(now: SystemTime) -> Result<Timestamp, EngineError> {
     }
     Ok(Timestamp::from_secs(seconds as u32))
 }
-fn rng() -> Result<OsRng, EngineError> {
-    let mut rng = OsRng;
-    rng.try_fill_bytes(&mut [0u8; 32])
+/// The system generator, probed first: rPGP takes only an infallible one,
+/// which panics if the system fails after the probe.
+fn rng() -> Result<UnwrapErr<SysRng>, EngineError> {
+    SysRng
+        .try_fill_bytes(&mut [0u8; 32])
         .map_err(|_| EngineError::RandomnessUnavailable)?;
-    Ok(rng)
+    Ok(UnwrapErr(SysRng))
 }
 fn password(bytes: &[u8]) -> Result<Password, EngineError> {
     if bytes.is_empty() {
@@ -194,7 +196,7 @@ fn signature_config(
     now: Timestamp,
 ) -> Result<SignatureConfig, EngineError> {
     let mut c = match key.version() {
-        KeyVersion::V6 => SignatureConfig::v6(rng()?, typ, key.algorithm(), HashAlgorithm::Sha256)
+        KeyVersion::V6 => SignatureConfig::v6(&mut rng()?, typ, key.algorithm(), HashAlgorithm::Sha256)
             .map_err(|_| EngineError::Internal)?,
         KeyVersion::V4 => SignatureConfig::v4(typ, key.algorithm(), HashAlgorithm::Sha256),
         _ => return Err(EngineError::PolicyViolation),
@@ -321,7 +323,7 @@ pub fn generate_key(
         ])
         .build()
         .map_err(|_| EngineError::Internal)?
-        .generate(rng()?)
+        .generate(&mut rng()?)
         .map_err(|_| EngineError::Internal)?;
     finish_generated(key, options, &pw, time, now)
 }
@@ -369,7 +371,7 @@ fn generate_v4(
             .map_err(|_| EngineError::Internal)?])
         .build()
         .map_err(|_| EngineError::Internal)?
-        .generate(rng()?)
+        .generate(&mut rng()?)
         .map_err(|_| EngineError::Internal)?;
     finish_generated(key, options, pw, time, now)
 }
@@ -540,7 +542,7 @@ fn allowed_signing(key: &impl KeyDetails) -> bool {
 fn allowed_encryption(key: &impl KeyDetails) -> bool {
     match key.public_params() {
         PublicParams::X25519(_) => true,
-        PublicParams::ECDH(p) => match p.curve() {
+        PublicParams::ECDH(p) => match p.curve_params.curve() {
             ECCCurve::P256 => true,
             ECCCurve::Curve25519Legacy => key.version() == KeyVersion::V4,
             _ => false,
@@ -945,7 +947,7 @@ pub fn sign_detached(
     let key = secret_key(secret)?;
     let unlocked = signer(&key, certs, options, passphrase, now)?;
     let signature = DetachedSignature::sign_binary_data_with_subpackets(
-        rng()?,
+        &mut rng()?,
         &Box::new(unlocked.key()),
         &Password::empty(),
         HashAlgorithm::Sha256,
@@ -1127,7 +1129,7 @@ fn encrypt_inner(
             let mut builder = $builder;
             for (cert, index) in certs.iter().zip(&indices) {
                 builder
-                    .encrypt_to_key(rng()?, &cert.public_subkeys[*index].key)
+                    .encrypt_to_key(&mut rng()?, &cert.public_subkeys[*index].key)
                     .map_err(|_| EngineError::Internal)?;
             }
             if let Some(key) = signer {
@@ -1142,15 +1144,15 @@ fn encrypt_inner(
                 );
             }
             builder
-                .to_armored_string(rng()?, ArmorOptions::default())
+                .to_armored_string(&mut rng()?, ArmorOptions::default())
                 .map_err(|_| EngineError::Internal)?
         }};
     }
     let source = MessageBuilder::from_reader("", Cursor::new(data));
     let message = if container.seipd_v2 {
-        seal!(source.seipd_v2(rng()?, container.cipher, AeadAlgorithm::Gcm, ChunkSize::default()))
+        seal!(source.seipd_v2(&mut rng()?, container.cipher, AeadAlgorithm::Gcm, ChunkSize::default()))
     } else {
-        seal!(source.seipd_v1(rng()?, container.cipher))
+        seal!(source.seipd_v1(&mut rng()?, container.cipher))
     }
     .into_bytes();
     // Include armor overhead in the bound so our existing receiver can read it.
@@ -1370,7 +1372,7 @@ mod tests {
                 .primary_user_id("RSA <rsa@example.org>".into())
                 .build()
                 .unwrap()
-                .generate(rand::thread_rng())
+                .generate(&mut UnwrapErr(SysRng))
                 .unwrap()
                 .primary_key
                 .public_params()
@@ -1414,7 +1416,7 @@ mod tests {
         let unexpected_password =
             Password::from(|| -> Zeroizing<Vec<u8>> { panic!("second password derivation") });
         let sig = DetachedSignature::sign_binary_data(
-            rand::thread_rng(),
+            &mut UnwrapErr(SysRng),
             &unlocked,
             &unexpected_password,
             HashAlgorithm::Sha256,

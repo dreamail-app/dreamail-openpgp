@@ -7,12 +7,12 @@
 use std::time::SystemTime;
 
 mod common;
+use common::rng;
 
 use pgp::composed::{ArmorOptions, DetachedSignature, KeyType, SecretKeyParamsBuilder,
                     SignedSecretKey, SubkeyParamsBuilder, EncryptionCaps};
 use pgp::crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm};
 use pgp::types::Password;
-use rand::thread_rng;
 
 fn generate(uid: &str) -> SignedSecretKey {
     let subkey = SubkeyParamsBuilder::default()
@@ -27,7 +27,7 @@ fn generate(uid: &str) -> SignedSecretKey {
         .can_sign(true)
         .primary_user_id(uid.into())
         .subkeys(vec![subkey]);
-    params.build().unwrap().generate(thread_rng()).unwrap()
+    params.build().unwrap().generate(&mut rng()).unwrap()
 }
 
 fn public_armor(key: &SignedSecretKey) -> Vec<u8> {
@@ -39,7 +39,7 @@ fn secret_armor(key: &SignedSecretKey) -> Vec<u8> {
 }
 
 fn detached(key: &SignedSecretKey, data: &[u8]) -> Vec<u8> {
-    DetachedSignature::sign_binary_data(thread_rng(), &key.primary_key, &Password::from(""),
+    DetachedSignature::sign_binary_data(&mut rng(), &key.primary_key, &Password::from(""),
                                         HashAlgorithm::Sha256, data)
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
@@ -147,7 +147,7 @@ mod outbound {
             .key
             .set_password_with_s2k(
                 &Password::from("different"),
-                S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V6),
+                S2kParams::new_default(&mut rng(), pgp::types::KeyVersion::V6),
             )
             .unwrap();
         let mixed = mixed.to_armored_bytes(ArmorOptions::default()).unwrap();

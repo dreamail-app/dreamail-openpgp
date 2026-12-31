@@ -26,8 +26,6 @@ TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 # Crates that publish no licence file: texts taken from upstream (licenses/README.md).
 SUPPLIED: dict[str, str] = {}
-# Crates with no licence text anywhere upstream (licenses/README.md says why).
-ACKNOWLEDGED = {"cx448"}
 
 
 def metadata(target: str) -> dict:
@@ -113,8 +111,7 @@ def main(argv: list[str]) -> int:
         problems = []
         if current != content:
             problems.append(f"{OUT.name} is out of date: run scripts/third_party_licenses.py")
-        problems += [f"no licence file shipped by {label}" for label in missing
-                     if label.split(" ")[0] not in ACKNOWLEDGED]
+        problems += [f"no licence file shipped by {label}" for label in missing]
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
