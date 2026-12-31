@@ -109,7 +109,8 @@ pub enum SignatureResult {
     /// Good maths, but the key is expired or revoked, the signing subkey is
     /// expired or revoked, or the signature itself has expired.
     KeyNotValid { signer: KeySummary },
-    /// A rejected hash (MD5, RIPEMD-160, SHA-1) or algorithm (Ed448).
+    /// A rejected hash (MD5, RIPEMD-160, SHA-1, or on an ECDSA key one
+    /// shorter than the curve) or algorithm (Ed448).
     Unsupported,
 }
 
@@ -174,8 +175,8 @@ fn secs(t: pgp::types::Timestamp) -> u64 {
 /// RIPEMD-160 are refused, SHA-1 is accepted, because many long-lived keys
 /// still carry SHA-1 self-signatures and rPGP checks them with
 /// collision-detecting SHA-1 (`sha1-checked`). On ECDSA keys rPGP itself
-/// (since 0.23) also requires a hash as long as the curve: a shorter one
-/// does not verify.
+/// (since 0.23) also requires a hash as long as the curve; a data signature
+/// with a shorter one is refused too (`hash_too_short`).
 fn data_hash_ok(sig: &Signature) -> bool {
     !matches!(sig.hash_alg(), None | Some(HashAlgorithm::Md5 | HashAlgorithm::Ripemd160 | HashAlgorithm::Sha1))
 }
@@ -397,6 +398,19 @@ impl<'a> SigningKey<'a> {
             SigningKey::Primary(k) => k.algorithm(),
             SigningKey::Subkey(k) => k.algorithm(),
         }
+    }
+
+    /// An ECDSA key, and a hash shorter than its curve (512 bits for P-521):
+    /// rPGP refuses the pair (RFC 9580 §5.2.3.2), with the untyped error it
+    /// gives a signature that does not match.
+    fn hash_too_short(self, sig: &Signature) -> bool {
+        let params = match self {
+            SigningKey::Primary(k) => k.public_params(),
+            SigningKey::Subkey(k) => k.public_params(),
+        };
+        let pgp::types::PublicParams::ECDSA(p) = params else { return false };
+        let digest = sig.hash_alg().and_then(HashAlgorithm::digest_size);
+        matches!((digest, p.field_size()), (Some(digest), Some(field)) if digest < field.min(64))
     }
 }
 
@@ -635,7 +649,8 @@ fn issuer_label(sig: &Signature) -> String {
 
 /// One signature against every certificate given.
 ///
-/// Order of checks: hash, issuer, maths, then time and standing. A
+/// Order of checks: hash (its length for an ECDSA key once the issuer is
+/// known), issuer, maths, then time and standing. A
 /// signature that verifies is reported against the key's standing; one
 /// created before its key existed or beyond the clock skew is `Bad`; an
 /// expired signature, or one by an unusable key, is `KeyNotValid`.
@@ -654,6 +669,7 @@ fn check_signature(
     // compete, and the caller's order (its current copy first) decides.
     let Some(issuers) = Issuers::of(sig) else { return SignatureResult::Bad };
     let mut issuer_known = false;
+    let mut hash_too_short = false;
     // Each attempt hashes the whole signed data: a signature naming many
     // keys must not multiply that. Two copies of one key cost two.
     let mut attempts = 0;
@@ -673,6 +689,10 @@ fn check_signature(
             continue;
         }
         for candidate in candidates {
+            if candidate.key.hash_too_short(sig) {
+                hash_too_short = true;
+                continue;
+            }
             attempts += 1;
             if attempts > MAX_VERIFY_ATTEMPTS {
                 return SignatureResult::Bad;
@@ -682,7 +702,9 @@ fn check_signature(
             }
         }
     }
-    if issuer_known {
+    if hash_too_short {
+        SignatureResult::Unsupported
+    } else if issuer_known {
         SignatureResult::Bad
     } else {
         SignatureResult::UnknownKey { key_id: issuer_label(sig) }

@@ -411,10 +411,12 @@ impl pgp::types::SigningKey for ShortHash<'_> {
     }
 }
 
-/// An ECDSA hash shorter than the curve does not verify (rPGP since 0.23,
-/// RFC 9580 §5.2.3.2): the data signature is bad, the certificate broken.
+/// An ECDSA hash shorter than the curve is refused (rPGP since 0.23,
+/// RFC 9580 §5.2.3.2): the data signature is unsupported, like one with
+/// SHA-1, and the certificate broken. Altered data with a hash that is long
+/// enough stays bad.
 #[test]
-fn an_ecdsa_hash_shorter_than_the_curve_does_not_verify() {
+fn an_ecdsa_hash_shorter_than_the_curve_is_refused() {
     let key = make(Spec { primary: KeyType::ECDSA(ECCCurve::P384), hash: HashAlgorithm::Sha384,
                           ..Default::default() });
     let data = b"payload";
@@ -426,7 +428,9 @@ fn an_ecdsa_hash_shorter_than_the_curve_does_not_verify() {
         let sig = armor_sig(config.sign(&ShortHash(&key.primary_key), &Password::empty(), &data[..]).unwrap());
         let result = engine::verify_detached(data, &sig, &public_armor(&key), now()).unwrap();
         assert_eq!(good_signer(&result), good, "{hash:?}");
-        assert_eq!(result == [SignatureResult::Bad], !good, "{hash:?}");
+        assert_eq!(result == [SignatureResult::Unsupported], !good, "{hash:?}");
+        let altered = engine::verify_detached(b"altered", &sig, &public_armor(&key), now()).unwrap();
+        assert_eq!(altered, [if good { SignatureResult::Bad } else { SignatureResult::Unsupported }], "{hash:?}");
 
         let mut cert = key.to_public_key();
         let user = &mut cert.details.users[0];

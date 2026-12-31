@@ -82,9 +82,9 @@ rPGP leaves to the application.
   still carry SHA-1 self-signatures, and rPGP checks them with
   collision-detecting SHA-1 (`sha1-checked`).
 - On ECDSA keys the hash must be at least as long as the curve, 512 bits for
-  P-521 (RFC 9580; enforced by rPGP since 0.23). A shorter one does not
-  verify: a data signature is `bad`, and a self-signature, SHA-1 included,
-  makes the key `broken`.
+  P-521 (RFC 9580; enforced by rPGP since 0.23). A data signature
+  with a shorter one is `unsupported`; a self-signature, SHA-1 included, does
+  not verify and makes the key `broken`.
 
 **Algorithms**
 - Ed448 and X448 are refused (`unsupported`; keys are not imported, messages
