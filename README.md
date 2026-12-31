@@ -109,8 +109,8 @@ rPGP leaves to the application.
   and does not count; a message only for a stub is `no_secret_key`.
 - A message to anonymous recipients (GnuPG's `--hidden-recipient`) is tried
   with every key. If none of ours opens it, it is `passphrase_required` while
-  one of them stays locked, then `no_secret_key`, or `policy_violation` if one
-  of them was left out as above.
+  one of them stays locked, then `no_secret_key`; if a key of ours was left
+  out, `unsupported` (X448) or `policy_violation` (weak protection).
 - A failed MDC (SEIPD v1, checked before any plaintext is released) or AEAD
   tag (SEIPD v2, GnuPG OCB) is `not_integrity_protected` too.
 - GnuPG's OCB Encrypted Data packet (type 20, LibrePGP), which GnuPG 2.4

@@ -616,6 +616,17 @@ fn ed448_and_x448_are_unsupported() {
     let msg = encrypt(&carol, None, true, b"secret");
     assert_eq!(engine::decrypt(&msg, &secret_armor(&carol), b"", b"", now()).map(|_| ()),
                Err(EngineError::Unsupported));
+
+    // A supported primary matches an anonymous recipient; the X448 subkey is
+    // still not used, whether the message names it or not.
+    let dan = make(Spec { uid: "Dan <dan@example.net>", encryption: KeyType::X448, ..Default::default() });
+    let eve = generate("Eve <eve@example.net>", None);
+    for msg in [encrypt(&dan, None, true, b"secret"), hidden_for(&dan), named_and_hidden_for(Some(&dan), &eve)] {
+        assert_eq!(engine::decrypt(&msg, &secret_armor(&dan), b"", b"", now()).map(|_| ()),
+                   Err(EngineError::Unsupported));
+    }
+    let keys = [secret_armor(&dan), secret_armor(&eve)].concat();
+    assert_eq!(engine::decrypt(&hidden_for(&eve), &keys, b"", b"", now()).unwrap().plaintext.as_slice(), b"hidden");
 }
 
 // MARK: - Decryption

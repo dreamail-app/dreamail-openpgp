@@ -871,9 +871,14 @@ pub fn decrypt(
     let (addressed, excluded) = recipients(&parsed, &secrets)?;
 
     // A key whose addressed component is under malleable or legacy CFB never
-    // reaches rPGP's unlock.
+    // reaches rPGP's unlock, and neither does a subkey on a refused algorithm:
+    // an anonymous recipient would match it through any other component.
     let usable: Vec<SignedSecretKey> = secrets.iter().zip(&excluded)
-        .filter(|(_, out)| !**out).map(|(k, _)| k.clone()).collect();
+        .filter(|(_, out)| !**out).map(|(k, _)| {
+            let mut key = k.clone();
+            key.secret_subkeys.retain(|sub| !refused_algorithm(sub.key.algorithm()));
+            key
+        }).collect();
     let password = Password::from(passphrase);
     let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
@@ -1238,6 +1243,7 @@ fn map_decrypt_error(error: PgpError, found: &Recipients<'_>, password: &Passwor
         PgpError::MissingKey if found.locked.iter().any(|key| !key.opens(password)) => {
             EngineError::PassphraseRequired
         }
+        PgpError::MissingKey if !found.named && found.refused => EngineError::Unsupported,
         PgpError::MissingKey if !found.named && found.weak => EngineError::PolicyViolation,
         PgpError::MissingKey if !found.named => EngineError::NoSecretKey,
         _ => content_error(&error, found.gnupg_aead),
