@@ -109,6 +109,10 @@ pub enum SignatureResult {
     /// Good maths, but the key is expired or revoked, the signing subkey is
     /// expired or revoked, or the signature itself has expired.
     KeyNotValid { signer: KeySummary },
+    /// Good maths, but the certificate that holds the key is `Broken`: it
+    /// proves neither whose key it is nor whether it was revoked. `key_id` is
+    /// the fingerprint of the key that verified; no user ID is given.
+    KeyUnusable { key_id: String },
     /// A rejected hash (MD5, RIPEMD-160, SHA-1, or on an ECDSA key one
     /// shorter than the curve) or algorithm (Ed448).
     Unsupported,
@@ -653,7 +657,8 @@ fn issuer_label(sig: &Signature) -> String {
 /// known), issuer, maths, then time and standing. A
 /// signature that verifies is reported against the key's standing; one
 /// created before its key existed or beyond the clock skew is `Bad`; an
-/// expired signature, or one by an unusable key, is `KeyNotValid`.
+/// expired signature, or one by a revoked or expired key, is `KeyNotValid`;
+/// one by a key whose certificate is broken is `KeyUnusable`.
 fn check_signature(
     sig: &Signature,
     certs: &[Cert<'_>],
@@ -673,22 +678,15 @@ fn check_signature(
     // Each attempt hashes the whole signed data: a signature naming many
     // keys must not multiply that. Two copies of one key cost two.
     let mut attempts = 0;
-    for cert in certs {
-        let candidates = cert.candidates(&issuers, now);
-        if candidates.is_empty() {
-            continue;
-        }
-        issuer_known = true;
-        // A broken certificate around another's key packet (say, Alice's
-        // subkey re-tagged as a primary) decides nothing. A broken copy of a
-        // key that also has a sound copy still decides: it may hold the
-        // revocation the sound copy lacks.
-        if cert.validity == Validity::Broken
-            && !cert.sound_copy
-        {
-            continue;
-        }
-        for candidate in candidates {
+    // A broken certificate around another's key packet (say, Alice's subkey
+    // re-tagged as a primary) is tried last, so it cannot take the place of a
+    // sound one. A broken copy of a key that also has a sound copy keeps its
+    // place: it may hold the revocation the sound copy lacks.
+    let (sound, broken): (Vec<_>, Vec<_>) =
+        certs.iter().partition(|c| c.validity != Validity::Broken || c.sound_copy);
+    for cert in sound.into_iter().chain(broken) {
+        for candidate in cert.candidates(&issuers, now) {
+            issuer_known = true;
             if candidate.key.hash_too_short(sig) {
                 hash_too_short = true;
                 continue;
@@ -729,7 +727,9 @@ fn judge(sig: &Signature, cert: &Cert<'_>, candidate: &Candidate<'_>, now: Syste
         .is_some_and(|d| now_s >= made + d);
     let summary = cert.summary(None, now);
     match summary.validity {
-        Validity::Broken => SignatureResult::Bad,
+        Validity::Broken => SignatureResult::KeyUnusable {
+            key_id: hex(candidate.key.as_dyn().fingerprint().as_bytes()),
+        },
         Validity::Unsupported => SignatureResult::Unsupported,
         Validity::Valid if candidate.usable && !signature_expired => {
             SignatureResult::Good { signer: summary }
