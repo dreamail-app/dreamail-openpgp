@@ -2447,7 +2447,8 @@ fn v6_direct_signature_stripping_cannot_remove_primary_expiry() {
             assert!(engine::import_public(&bytes, late).is_err());
             assert!(matches!(
                 &engine::verify_detached(b"expiry", &signature, &bytes, late).unwrap()[..],
-                [SignatureResult::Bad]
+                [SignatureResult::KeyUnusable { key_id }]
+                    if *key_id == hex_fingerprint(&cert.public_subkeys[0].key)
             ));
             assert!(matches!(
                 merge(&bytes, &bytes, late),

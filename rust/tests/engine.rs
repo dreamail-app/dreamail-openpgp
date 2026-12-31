@@ -222,7 +222,32 @@ fn a_broken_key_is_not_imported() {
     assert_eq!(engine::import_public(&armored, now()).map(|_| ()), Err(EngineError::Malformed));
     let data = b"payload";
     let result = engine::verify_detached(data, &detached(&alice, "", data), &armored, now()).unwrap();
-    assert_eq!(result, vec![SignatureResult::Bad]);
+    let fingerprint = engine::inspect_keys(&armored, now()).unwrap()[0].fingerprint.clone();
+    assert_eq!(result, vec![SignatureResult::KeyUnusable { key_id: fingerprint.clone() }]);
+    // The key reported is the one that verified, not another the signature
+    // names first (issuer subpackets may be unauthenticated).
+    let bob = generate("Bob <bob@example.org>", None);
+    let mut config = DetachedSignature::sign_binary_data(&mut rng(), &alice.primary_key, &Password::empty(),
+        HashAlgorithm::Sha256, &data[..]).unwrap().signature.config().unwrap().clone();
+    config.hashed_subpackets.retain(|s| !matches!(s.data, SubpacketData::IssuerFingerprint(_)));
+    config.unhashed_subpackets = [&bob, &alice].iter().map(|k| Subpacket::regular(
+        SubpacketData::IssuerFingerprint(k.primary_key.fingerprint())).unwrap()).collect();
+    let named = armor_sig(config.sign(&alice.primary_key, &Password::empty(), &data[..]).unwrap());
+    assert_eq!(engine::verify_detached(data, &named, &armored, now()).unwrap(),
+               vec![SignatureResult::KeyUnusable { key_id: fingerprint.clone() }]);
+    // Nor does the other key's sound certificate, tried first, hide it.
+    let with_bob = [public_armor(&bob), armored.clone()].concat();
+    assert_eq!(engine::verify_detached(data, &named, &with_bob, now()).unwrap(),
+               vec![SignatureResult::KeyUnusable { key_id: fingerprint }]);
+    assert_eq!(engine::verify_detached(b"altered", &named, &with_bob, now()).unwrap(), vec![SignatureResult::Bad]);
+    // Altered data is still an invalid signature, and a sound copy given
+    // after the broken one still names no one.
+    let sig = detached(&alice, "", data);
+    assert_eq!(engine::verify_detached(b"altered", &sig, &armored, now()).unwrap(), vec![SignatureResult::Bad]);
+    let both = [armored, public_armor(&alice)].concat();
+    assert!(matches!(&engine::verify_detached(data, &sig, &both, now()).unwrap()[..],
+                     [SignatureResult::KeyUnusable { .. }]));
+    assert_eq!(engine::verify_detached(b"altered", &sig, &both, now()).unwrap(), vec![SignatureResult::Bad]);
 }
 
 /// A third-party certification on a user ID (common in GnuPG exports) must
@@ -311,9 +336,9 @@ fn a_revoked_key_signs_nothing_valid() {
     let broken = armor_public(&broken);
     let certs = [broken.clone(), public_armor(&alice)].concat();
     let result = engine::verify_detached(data, &sig, &certs, now()).unwrap();
-    assert!(matches!(&result[..], [SignatureResult::Bad]), "{result:?}");
+    assert!(matches!(&result[..], [SignatureResult::KeyUnusable { .. }]), "{result:?}");
     let out = engine::decrypt(&msg, &secret_armor(&alice), b"", &broken, now()).unwrap();
-    assert!(matches!(&out.signatures[..], [SignatureResult::Bad]), "{:?}", out.signatures);
+    assert!(matches!(&out.signatures[..], [SignatureResult::KeyUnusable { .. }]), "{:?}", out.signatures);
 }
 
 /// Expiry comes from the newest applicable self-signature.
@@ -452,6 +477,15 @@ fn an_ecdsa_hash_shorter_than_the_curve_is_refused() {
             &Password::empty(), Tag::UserId, &user.id).unwrap()];
         assert_eq!(engine::inspect_keys(&armor_public(&cert), now()).unwrap()[0].validity,
                    if good { Validity::Valid } else { Validity::Broken }, "{hash:?}");
+        if !good {
+            assert_eq!(engine::verify_detached(data, &sig, &armor_public(&cert), now()).unwrap(),
+                       [SignatureResult::Unsupported], "short hash, broken key");
+        }
+        // A sound data signature by that key: not invalid, only unattributed.
+        let sig = detached_with(&key, "", data, HashAlgorithm::Sha384);
+        let result = engine::verify_detached(data, &sig, &armor_public(&cert), now()).unwrap();
+        assert!(if good { good_signer(&result) }
+                else { matches!(&result[..], [SignatureResult::KeyUnusable { .. }]) }, "{hash:?}: {result:?}");
     }
 }
 
@@ -1906,7 +1940,8 @@ fn a_broken_certificate_around_anothers_key_decides_nothing() {
     let body = alice.to_public_key().public_subkeys[1].key.to_bytes().unwrap();
     let hostile = [packet(6, &body), packet(13, b"Mallory <m@example.net>")].concat();
     assert!(matches!(&engine::verify_detached(data, &sig, &hostile, now()).unwrap()[..],
-                     [SignatureResult::Bad]));
+                     [SignatureResult::KeyUnusable { .. }]));
+    assert_eq!(engine::verify_detached(b"altered", &sig, &hostile, now()).unwrap(), vec![SignatureResult::Bad]);
     let alice_binary = alice.to_public_key().to_bytes().unwrap();
     // Also when the hostile certificate is given twice.
     for certs in [[hostile.clone(), alice_binary.clone()].concat(),
@@ -1962,6 +1997,16 @@ fn verification_attempts_per_signature_are_capped() {
         SubpacketConfig::UserDefined { hashed, unhashed })
         .unwrap()
         .signature);
+    // Broken certificates are tried last: they do not use up the attempts.
+    let broken: Vec<u8> = others.iter().flat_map(|other| {
+        let mut cert = other.to_public_key();
+        cert.details.users[0].id =
+            pgp::packet::UserId::from_str(Default::default(), "Mallory <mallory@example.net>").unwrap();
+        armor_public(&cert)
+    }).collect();
+    assert!(engine::inspect_keys(&broken, now()).unwrap().iter().all(|k| k.validity == Validity::Broken));
+    let after_broken = [broken, public_armor(&alice)].concat();
+    assert!(good_signer(&engine::verify_detached(data, &sig, &after_broken, now()).unwrap()));
     let others: Vec<u8> = others.iter().flat_map(public_armor).collect();
     let first = [public_armor(&alice), others.clone()].concat();
     assert!(good_signer(&engine::verify_detached(data, &sig, &first, now()).unwrap()));

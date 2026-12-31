@@ -72,6 +72,12 @@ rPGP leaves to the application.
   flag, it is not revoked, and its own expiry has not passed.
 - A signature by a revoked or expired key or subkey, or an expired signature,
   is `key_not_valid`.
+- A signature that verifies under a `broken` key is `key_unusable`. `key_id` is
+  the fingerprint of the key or subkey that verified, an identifier only: no
+  user ID is given, because nothing in the certificate can be trusted, and a
+  revocation in it is not reported. When a sound copy of the same certificate is
+  given too, the first of the two decides; any other sound certificate goes
+  first. Altered data stays `bad`.
 - A signature created before its key, or more than 10 minutes in the future,
   is `bad`.
 
@@ -83,10 +89,10 @@ rPGP leaves to the application.
   collision-detecting SHA-1 (`sha1-checked`).
 - On ECDSA keys the hash must be at least as long as the curve, 512 bits for
   P-521 (RFC 9580; enforced by rPGP since 0.23). A shorter one,
-  SHA-1 included, does not verify. A data signature, by a key that is not
-  broken, is then `unsupported`; a user ID or direct-key self-signature makes
-  the key `broken`; a subkey binding does not count, and neither does a
-  revocation: the key stays unrevoked.
+  SHA-1 included, does not verify. A data signature is then `unsupported`; a
+  user ID or direct-key self-signature makes the key `broken`; a subkey
+  binding does not count, and neither does a revocation: the key stays
+  unrevoked.
 
 **Algorithms**
 - Ed448 and X448 are refused (`unsupported`; keys are not imported, messages
