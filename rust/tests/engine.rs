@@ -730,9 +730,17 @@ fn decrypt_errors() {
 
 /// A message to an anonymous recipient (wildcard key ID).
 fn hidden_for(to: &SignedSecretKey) -> Vec<u8> {
+    named_and_hidden_for(None, to)
+}
+
+/// The same, after a recipient named by key ID.
+fn named_and_hidden_for(named: Option<&SignedSecretKey>, to: &SignedSecretKey) -> Vec<u8> {
     let mut rng = rng();
     let mut builder = MessageBuilder::from_bytes("", &b"hidden"[..])
         .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    if let Some(key) = named {
+        builder.encrypt_to_key(&mut rng, &key.to_public_key().public_subkeys[0]).unwrap();
+    }
     builder.encrypt_to_key_anonymous(&mut rng, &to.to_public_key().public_subkeys[0]).unwrap();
     builder.to_vec(&mut rng).unwrap()
 }
@@ -746,12 +754,21 @@ fn an_anonymous_recipient_that_is_not_us_is_no_secret_key() {
     let ours = hidden_for(&locked);
     assert_eq!(engine::decrypt(&ours, &secret_armor(&locked), b"pw", b"", now()).unwrap().plaintext.as_slice(),
                b"hidden");
-    let other = hidden_for(&generate("Eve <eve@example.net>", None));
+    let eve = generate("Eve <eve@example.net>", None);
+    let other = hidden_for(&eve);
     for (key, pw, verdict) in [(&locked, "pw", EngineError::NoSecretKey), (&open, "", EngineError::NoSecretKey),
                                (&locked, "wrong", EngineError::PassphraseRequired)] {
         assert_eq!(engine::decrypt(&other, &secret_armor(key), pw.as_bytes(), b"", now()).map(|_| ()),
                    Err(verdict), "passphrase {pw:?}");
     }
+    // A message that also names us is for us: a damaged session key (the
+    // last octet of the first packet, after a two-octet header) says so.
+    let mut both = named_and_hidden_for(Some(&open), &eve);
+    let decrypt = |msg: &[u8]| engine::decrypt(msg, &secret_armor(&open), b"", b"", now()).map(|_| ());
+    assert_eq!(decrypt(&both), Ok(()));
+    let last = 1 + usize::from(both[1]);
+    both[last] ^= 0x01;
+    assert_eq!(decrypt(&both), Err(EngineError::Malformed));
 }
 
 /// Secret keys under S2K usage 255 (malleable CFB) or legacy CFB never
