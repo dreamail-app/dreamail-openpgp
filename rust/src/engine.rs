@@ -80,7 +80,7 @@ pub enum Validity {
     /// ID is bound: nothing in it can be trusted.
     Broken,
     /// An algorithm this engine refuses (Ed448, X448: rPGP implements them
-    /// with the unaudited `cx448` crate).
+    /// with the unaudited `ed448-goldilocks` and `x448` crates).
     Unsupported,
 }
 
@@ -1267,6 +1267,7 @@ mod tests {
             EncryptionCaps, KeyType, MessageBuilder, SecretKeyParamsBuilder, SubkeyParamsBuilder,
         };
         use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        use rand::{rand_core::UnwrapErr, rngs::SysRng};
         let keys: Vec<_> = ["Alice", "Bob"]
             .into_iter()
             .map(|uid| {
@@ -1285,17 +1286,17 @@ mod tests {
                         .unwrap()])
                     .build()
                     .unwrap()
-                    .generate(rand::thread_rng())
+                    .generate(&mut UnwrapErr(SysRng))
                     .unwrap()
             })
             .collect();
         let public = keys[0].to_public_key();
         let mut builder = MessageBuilder::from_bytes("", &b"secret"[..])
-            .seipd_v1(rand::thread_rng(), SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut UnwrapErr(SysRng), SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(rand::thread_rng(), &public.public_subkeys[0])
+            .encrypt_to_key(&mut UnwrapErr(SysRng), &public.public_subkeys[0])
             .unwrap();
-        let ciphertext = builder.to_vec(rand::thread_rng()).unwrap();
+        let ciphertext = builder.to_vec(&mut UnwrapErr(SysRng)).unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
         let counter = attempts.clone();
         let password = Password::from(move || {

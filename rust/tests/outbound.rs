@@ -56,14 +56,14 @@ fn cfb_protected(key: &GeneratedKeyMaterial) -> SignedSecretKey {
         .primary_key
         .set_password_with_s2k(
             &Password::from(PW),
-            S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V4),
+            S2kParams::new_default(&mut rng(), pgp::types::KeyVersion::V4),
         )
         .unwrap();
     for sub in &mut secret.secret_subkeys {
         sub.key
             .set_password_with_s2k(
                 &Password::from(PW),
-                S2kParams::new_default(rand::thread_rng(), pgp::types::KeyVersion::V4),
+                S2kParams::new_default(&mut rng(), pgp::types::KeyVersion::V4),
             )
             .unwrap();
     }
@@ -297,7 +297,7 @@ fn gnupg_key(
         .subkeys(subkeys)
         .build()
         .unwrap()
-        .generate(rand::thread_rng())
+        .generate(&mut rng())
         .unwrap()
 }
 fn issuer(signature: &[u8]) -> String {
@@ -524,7 +524,7 @@ fn a_legacy_primary_with_a_native_x25519_subkey_is_an_encryption_recipient() {
             .unwrap()])
         .build()
         .unwrap()
-        .generate(rand::thread_rng())
+        .generate(&mut rng())
         .unwrap();
     let primary = hex_fingerprint(&key.primary_key);
     let certs = [
@@ -653,7 +653,7 @@ fn rsa_key(primary_bits: u32, subkey_bits: u32) -> SignedSecretKey {
             .unwrap()])
         .build()
         .unwrap()
-        .generate(rand::thread_rng())
+        .generate(&mut rng())
         .unwrap()
 }
 
@@ -867,7 +867,7 @@ fn generated_profiles_have_valid_expiring_separate_protected_keys_and_revocation
 /// Cv25519 encryption subkey (KDF SHA-256, AES-128), SEIPD v1 only, no AEAD
 /// preferences, SHA-256 self-signatures that expire with the key.
 fn v4_compatible_layout(key: &GeneratedKeyMaterial, public: &SignedPublicKey, expiry: u64) {
-    use pgp::types::{EcdhPublicParams, PublicParams};
+    use pgp::types::{EcdhPublicParams, EcdhPublicParamsCurve, PublicParams};
     let summary = &key.key;
     assert_eq!((summary.version, summary.algorithm.as_str()), (4, "EdDSALegacy"));
     assert_eq!(summary.fingerprint.len(), 40);
@@ -880,7 +880,8 @@ fn v4_compatible_layout(key: &GeneratedKeyMaterial, public: &SignedPublicKey, ex
     assert_eq!(sub.expires, Some(expiry));
     assert!(matches!(
         public.public_subkeys[0].key.public_params(),
-        PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy {
+        PublicParams::ECDH(EcdhPublicParams {
+            curve_params: EcdhPublicParamsCurve::Curve25519Legacy { .. },
             hash: HashAlgorithm::Sha256,
             alg_sym: SymmetricKeyAlgorithm::AES128,
             ..
@@ -1995,7 +1996,7 @@ fn foreign_certifications(cert: &SignedPublicKey, count: usize) -> Vec<pgp::pack
                 .id
                 .clone()
                 .sign_third_party(
-                    rand::thread_rng(),
+                    &mut rng(),
                     &alice.primary_key,
                     &Password::empty(),
                     &cert.primary_key,
@@ -2047,7 +2048,7 @@ fn certificate_merge_drops_foreign_signatures_and_foreign_only_components() {
     stranger.signatures = stranger
         .id
         .sign_third_party(
-            rand::thread_rng(),
+            &mut rng(),
             &unprotected(alice()).primary_key,
             &Password::empty(),
             &stored.primary_key,

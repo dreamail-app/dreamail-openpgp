@@ -38,7 +38,7 @@ rPGP is MIT or Apache-2.0, implements RFC 9580 and 4880, and has been audited
 | rPGP | crate `pgp` `=0.23.0` (crates.io, 19 December 2026), MIT OR Apache-2.0 |
 | rPGP crate checksum (crates.io, also in `rust/Cargo.lock`) | `6007320ccc4b3dc877c70b3e20d975ef125a3e45b00c253fa3e528895d8e30d8` |
 | rPGP git tag `v0.23.0` | tag object `c7402fa60301d73eb56f6f050e067f7502f9e8dc`, commit `a9380e72c23a8f0285d5a22c1348ce96c2e5db49` |
-| Every other crate | `rust/Cargo.lock` (155 packages including test-only ones; 149 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
+| Every other crate | `rust/Cargo.lock` (149 packages including test-only ones; 144 linked into the macOS library), fetched with `--locked`, built `--offline`; all under permissive licences; no C code is compiled |
 | Rust compiler | `rust/rust-toolchain.toml`: 1.97.0 |
 | Default features | off (`default-features = false`: no bzip2) |
 | GitHub Actions | pinned by full commit SHA |
@@ -84,11 +84,13 @@ rPGP leaves to the application.
 
 **Algorithms**
 - Ed448 and X448 are refused (`unsupported`; keys are not imported, messages
-  only to such keys are not decrypted). rPGP implements them with `cx448`,
-  whose README says it has not been audited or reviewed and which ships no
-  licence text. It is a mandatory dependency of rPGP 0.22.1: no feature flag
-  removes it from the build, so the refusal is policy only. Reversible
-  decision of the owner.
+  only to such keys are not decrypted). rPGP implements them with
+  `ed448-goldilocks` and `x448` (pre-releases), whose READMEs say they have
+  not been audited or reviewed. They are mandatory dependencies of rPGP
+  0.23.0: no feature flag removes them from the build, so the refusal is
+  policy only. Reversible decision of the owner.
+- Brainpool P-256 and P-384 keys (rPGP since 0.23) verify and decrypt;
+  outbound operations refuse them (`docs/OUTBOUND.md`).
 
 **Decryption**
 - Legacy SED (no integrity check) is refused before decrypting:
@@ -177,23 +179,10 @@ rPGP leaves to the application.
 
 ## Known limits
 
-- **Timing side channels:**
-  - `rsa` 0.9.10, RUSTSEC-2023-0071 (Marvin): needs a timing oracle on RSA
-    decryption. No fixed 0.9 release exists.
-  - `crypto-bigint` 0.5.5, RUSTSEC-2026-0387: the fix is only in 0.7.6, and
-    rPGP's `elliptic-curve` 0.13 needs 0.5. Exploiting it needs local timing or
-    microarchitectural observation of secret-key operations.
-
-  Both are allow-listed in `rust/deny.toml` with their reason. Every other
-  applicable advisory fails CI.
-- **AVX-512 advisory (not applicable to the pinned build):**
-  `curve25519-dalek` 4.1.3, [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620).
-  Its affected AVX-512 code is nightly-only; CI and releases use the pinned
-  stable compiler. RustSec explicitly lists stable compilation as a workaround.
-  The advisory is allow-listed for this build configuration, with a regression
-  check requiring re-evaluation if the locked dalek version or pinned stable
-  toolchain changes. This is not an exception for arbitrary builds of dalek;
-  remove or revisit it when rPGP can use the fixed dalek 5.1 release.
+- **Advisories:** none is allow-listed in `rust/deny.toml`: any applicable
+  advisory fails CI. rPGP 0.23 brought the fixed releases of `rsa`
+  (RUSTSEC-2023-0071), `crypto-bigint` (RUSTSEC-2026-0387) and
+  `curve25519-dalek` (RUSTSEC-2026-0620).
 - **Legacy algorithms** compiled into rPGP, with no feature to remove them,
   are refused by the policy above.
 - **Not evaluated:** designated revokers, third-party certifications (no web
@@ -213,7 +202,7 @@ rPGP leaves to the application.
   `scripts/third_party_licenses.py` from `rust/Cargo.lock`, checked in CI, and
   attached to every release.
 - Crates that publish no licence file: their texts come from upstream, see
-  `licenses/README.md`. `cx448` has none anywhere.
+  `licenses/README.md` (none at present).
 - MIT, Apache-2.0 and BSD require their notices in redistributed binaries; how
   a public DreaMail release ships them is decided at distribution time.
 
@@ -279,8 +268,8 @@ and pull requests from forks with the same branch name are ignored.
 The tests are therefore the gate for an upgrade that passes them. The
 report's checklist is what a person still reads, after the merge: the rPGP
 changelog; whether the policy in `rust/src/engine.rs` still holds (error
-mapping, `enable_gnupg_aead`, refused algorithms); whether `cx448` is still
-mandatory; the `rust/deny.toml` ignores and the known limits; licence files
+mapping, `enable_gnupg_aead`, refused algorithms); whether `ed448-goldilocks`
+and `x448` are still mandatory and unaudited; the `rust/deny.toml` ignores and the known limits; licence files
 of new crates. The upgrade does
 not reach the app until DreaMail moves its `revision` (below).
 

@@ -11,10 +11,14 @@ use pgp::composed::{
 use pgp::crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
 use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{CompressionAlgorithm, KeyDetails, Password, Tag, Timestamp};
-use rand::thread_rng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 use smallvec::smallvec;
 
 // MARK: - Helpers
+
+fn rng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
+}
 
 struct Spec<'a> {
     uid: &'a str,
@@ -62,7 +66,7 @@ fn make(spec: Spec<'_>) -> SignedSecretKey {
         .preferred_hash_algorithms(smallvec![spec.hash])
         .preferred_compression_algorithms(smallvec![])
         .subkeys(subkeys);
-    params.build().unwrap().generate(thread_rng()).unwrap()
+    params.build().unwrap().generate(&mut rng()).unwrap()
 }
 
 fn generate(uid: &str, passphrase: Option<&str>) -> SignedSecretKey {
@@ -90,7 +94,7 @@ fn detached(key: &SignedSecretKey, pw: &str, data: &[u8]) -> Vec<u8> {
 }
 
 fn detached_with(key: &SignedSecretKey, pw: &str, data: &[u8], hash: HashAlgorithm) -> Vec<u8> {
-    DetachedSignature::sign_binary_data(thread_rng(), &key.primary_key, &Password::from(pw),
+    DetachedSignature::sign_binary_data(&mut rng(), &key.primary_key, &Password::from(pw),
                                         hash, data)
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
@@ -230,7 +234,7 @@ fn third_party_certifications_do_not_break_a_key() {
     let mut cert = alice.to_public_key();
     let certified = cert.details.users[0]
         .id
-        .sign_third_party(thread_rng(), &bob.primary_key, &Password::empty(), &cert.primary_key,
+        .sign_third_party(&mut rng(), &bob.primary_key, &Password::empty(), &cert.primary_key,
                           SignatureType::CertGeneric)
         .unwrap();
     cert.details.users[0].signatures.extend(certified.signatures);
@@ -246,7 +250,7 @@ fn revoked_user_ids_are_left_out() {
     let alice = make(Spec { more_uids: &["Old <old@example.org>"], ..Default::default() });
     let mut cert = alice.to_public_key();
     let index = cert.details.users.iter().position(|u| u.id.as_str() == Some("Old <old@example.org>")).unwrap();
-    let mut config = SignatureConfig::from_key(thread_rng(), &alice.primary_key,
+    let mut config = SignatureConfig::from_key(&mut rng(), &alice.primary_key,
                                                SignatureType::CertRevocation).unwrap();
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
@@ -268,7 +272,7 @@ fn revoked_user_ids_are_left_out() {
 fn a_revoked_key_signs_nothing_valid() {
     let alice = generate("Alice <alice@example.org>", None);
     let mut cert = alice.to_public_key();
-    let mut config = SignatureConfig::from_key(thread_rng(), &alice.primary_key,
+    let mut config = SignatureConfig::from_key(&mut rng(), &alice.primary_key,
                                                SignatureType::KeyRevocation).unwrap();
     config.hashed_subpackets =
         vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
@@ -359,7 +363,7 @@ fn detached_good_bad_and_unknown() {
 #[test]
 fn text_signature_over_canonical_text() {
     let alice = generate("Alice <alice@example.org>", None);
-    let sig = DetachedSignature::sign_text_data(thread_rng(), &alice.primary_key, &Password::empty(),
+    let sig = DetachedSignature::sign_text_data(&mut rng(), &alice.primary_key, &Password::empty(),
                                                 HashAlgorithm::Sha256, &b"line one\nline two\n"[..])
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
@@ -388,7 +392,7 @@ fn signature_times_are_checked() {
     let alice = generate("Alice <alice@example.org>", None);
     let certs = public_armor(&alice);
     let data = b"payload";
-    let base = DetachedSignature::sign_binary_data(thread_rng(), &alice.primary_key, &Password::empty(),
+    let base = DetachedSignature::sign_binary_data(&mut rng(), &alice.primary_key, &Password::empty(),
                                                    HashAlgorithm::Sha256, &data[..]).unwrap();
     let config = base.signature.config().unwrap().clone();
     let sign = |config: SignatureConfig| armor_sig(config.sign(&alice.primary_key, &Password::empty(), &data[..]).unwrap());
@@ -416,7 +420,7 @@ fn the_primary_key_signs_data_only_with_the_sign_flag() {
 }
 
 fn subkey_sig(key: &SignedSecretKey, data: &[u8]) -> Vec<u8> {
-    DetachedSignature::sign_binary_data(thread_rng(), &key.secret_subkeys[1].key, &Password::empty(),
+    DetachedSignature::sign_binary_data(&mut rng(), &key.secret_subkeys[1].key, &Password::empty(),
                                         HashAlgorithm::Sha256, data)
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
@@ -432,7 +436,7 @@ fn signing_subkey_good_revoked_and_expired() {
 
     // Revoked subkey: key_not_valid, not unknown_key.
     let mut revoked = alice.to_public_key();
-    let mut config = SignatureConfig::from_key(thread_rng(), &alice.primary_key,
+    let mut config = SignatureConfig::from_key(&mut rng(), &alice.primary_key,
                                                SignatureType::SubkeyRevocation).unwrap();
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
@@ -498,7 +502,7 @@ fn malformed_inputs_are_errors_not_panics() {
 #[test]
 fn cleartext_signed_text_is_what_was_signed() {
     let alice = generate("Alice <alice@example.org>", None);
-    let msg = CleartextSignedMessage::sign(thread_rng(), "Hello\n- dashes\n", &alice.primary_key,
+    let msg = CleartextSignedMessage::sign(&mut rng(), "Hello\n- dashes\n", &alice.primary_key,
                                            &Password::empty())
         .unwrap()
         .to_armored_bytes(ArmorOptions::default())
@@ -508,7 +512,7 @@ fn cleartext_signed_text_is_what_was_signed() {
     assert_eq!(String::from_utf8(result.signed_text).unwrap(), "Hello\r\n- dashes\r\n");
 }
 
-/// Ed448 and X448 rely on the unaudited cx448 crate: refused.
+/// Ed448 and X448 rely on unaudited crates (ed448-goldilocks, x448): refused.
 #[test]
 fn ed448_and_x448_are_unsupported() {
     let carol = make(Spec { uid: "Carol <carol@example.net>", primary: KeyType::Ed448,
@@ -535,7 +539,7 @@ fn encrypt(to: &SignedSecretKey, signer: Option<&SignedSecretKey>, v2: bool, pla
 
 /// SEIPD v2 (AES-256, OCB) to the first subkey of each of `to`.
 fn encrypt_to(to: &[&SignedPublicKey], plaintext: &[u8]) -> Vec<u8> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
         .seipd_v2(&mut rng, SymmetricKeyAlgorithm::AES256, pgp::crypto::aead::AeadAlgorithm::Ocb,
                   pgp::crypto::aead::ChunkSize::default());
@@ -547,7 +551,7 @@ fn encrypt_to(to: &[&SignedPublicKey], plaintext: &[u8]) -> Vec<u8> {
 
 fn encrypt_with(to: &SignedSecretKey, signer: Option<&SignedSecretKey>, v2: bool, plaintext: &[u8],
                 compression: Option<CompressionAlgorithm>, armored: bool) -> Vec<u8> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let public = to.to_public_key();
     let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec());
     if let Some(c) = compression {
@@ -1113,7 +1117,7 @@ fn cleartext_distinct_signature_limit_preserves_duplicate_handling() {
     let alice = generate("Alice <alice@example.org>", None);
     let certs = public_armor(&alice);
     let one = CleartextSignedMessage::sign(
-        thread_rng(),
+        &mut rng(),
         "payload",
         &alice.primary_key,
         &Password::empty(),
@@ -1453,6 +1457,28 @@ fn gnupg_encrypts_to_a_generated_v4_compatible_key() {
     assert!(good_signer(&out.signatures));
 }
 
+/// GnuPG's Brainpool P-256 and P-384 keys (rPGP since 0.23) decrypt and
+/// verify; outbound policy refuses to encrypt to them or sign with them.
+#[test]
+fn gnupg_brainpool_keys_are_incoming_only() {
+    let gpg = Gpg::new();
+    for curve in ["brainpoolP256r1", "brainpoolP384r1"] {
+        let uid = format!("{curve}@example.org");
+        gpg.run(&["--quick-generate-key", &uid, curve, "cert,sign", "never"], b"");
+        gpg.run(&["--quick-add-key", &gpg_fingerprint(&gpg, &uid), curve, "encr", "never"], b"");
+        let secret = gpg.run(&["--armor", "--export-secret-keys", &uid], b"");
+        let public = gpg.run(&["--armor", "--export", &uid], b"");
+        let msg = gpg.encrypt(&uid, &["--sign", "--local-user", &uid], b"Ciao");
+        let out = engine::decrypt(&msg, &secret, b"", &public, now()).unwrap();
+        assert_eq!(out.plaintext.as_slice(), b"Ciao", "{curve}");
+        assert!(good_signer(&out.signatures), "{curve}");
+        let summary = &engine::inspect_keys(&public, now()).unwrap()[0];
+        assert_eq!(summary.validity, Validity::Valid, "{curve}");
+        assert!(!summary.can_sign_outbound, "{curve}");
+        assert!(summary.subkeys.iter().all(|s| !s.can_encrypt_outbound && !s.can_sign_outbound), "{curve}");
+    }
+}
+
 /// One subkey listed many times is judged once: the cost stays linear.
 #[test]
 fn a_subkey_listed_many_times_is_judged_once() {
@@ -1498,7 +1524,7 @@ fn many_signatures(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: u
 fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatures: usize,
                          compressed: bool, outer: usize) -> Vec<u8> {
     use pgp::packet::{LiteralData, PacketTrait};
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let text = b"hello";
     let mut one = Vec::new();
     DetachedSignature::sign_binary_data(&mut rng, &signer.primary_key, &Password::empty(),
@@ -1523,8 +1549,9 @@ fn many_signatures_under(to: &SignedSecretKey, signer: &SignedSecretKey, signatu
 /// `inner` packets in SEIPD v1 to `to`.
 fn encrypted_to(to: &SignedSecretKey, inner: &[u8]) -> Vec<u8> {
     use pgp::packet::{PacketTrait, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData};
-    let mut rng = thread_rng();
-    let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let mut rng = rng();
+    let mut key = vec![0u8; 32];
+    rng.fill_bytes(&mut key);
     let public = to.to_public_key();
     let mut out = Vec::new();
     PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &key[..].into(),
@@ -1570,7 +1597,7 @@ fn signed_and_compressed_layers_nest() {
     let alice = generate("Alice <alice@example.org>", None);
     let bob = generate("Bob <bob@example.net>", None);
     let mut sig = Vec::new();
-    DetachedSignature::sign_binary_data(thread_rng(), &alice.primary_key, &Password::empty(),
+    DetachedSignature::sign_binary_data(&mut rng(), &alice.primary_key, &Password::empty(),
                                         HashAlgorithm::Sha256, &b"hello"[..])
         .unwrap()
         .signature
@@ -1621,8 +1648,9 @@ fn a_subkey_bound_without_the_sign_flag_signs_for_nobody() {
 fn seipd_v2_to(to: &SignedSecretKey, inner: &[u8]) -> (Vec<u8>, Vec<u8>) {
     use pgp::packet::{PacketTrait, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData};
     use pgp::ser::Serialize;
-    let mut rng = thread_rng();
-    let key: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let mut rng = rng();
+    let mut key = vec![0u8; 32];
+    rng.fill_bytes(&mut key);
     let public = to.to_public_key();
     let mut esk = Vec::new();
     PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &key[..].into(), &public.public_subkeys[0].key, false)
@@ -1673,7 +1701,7 @@ fn data_after_the_compressed_packet_is_still_checked() {
     // The same checks through nested and signed layers.
     let alice = generate("Alice <alice@example.org>", None);
     let mut sig = Vec::new();
-    DetachedSignature::sign_binary_data(thread_rng(), &alice.primary_key, &Password::empty(),
+    DetachedSignature::sign_binary_data(&mut rng(), &alice.primary_key, &Password::empty(),
                                         HashAlgorithm::Sha256, &b"shown"[..])
         .unwrap()
         .signature
@@ -1734,7 +1762,7 @@ fn a_signature_with_too_many_issuers_is_bad() {
         }
         let hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
         armor_sig(DetachedSignature::sign_binary_data_with_subpackets(
-            thread_rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
+            &mut rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
             SubpacketConfig::UserDefined { hashed, unhashed })
             .unwrap()
             .signature)
@@ -1760,7 +1788,7 @@ fn verification_attempts_per_signature_are_capped() {
     }
     let hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
     let sig = armor_sig(DetachedSignature::sign_binary_data_with_subpackets(
-        thread_rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
+        &mut rng(), &alice.primary_key, &Password::empty(), HashAlgorithm::Sha256, &data[..],
         SubpacketConfig::UserDefined { hashed, unhashed })
         .unwrap()
         .signature);
@@ -1783,7 +1811,7 @@ fn certificate_merge_renews_v4_expiry_and_drops_third_party_certifications() {
             .sign_certification(&alice.primary_key, &old.primary_key, &Password::empty(), Tag::UserId, &user.id).unwrap()];
     }
     let third_party = old.details.users[0].id.clone()
-        .sign_third_party(thread_rng(), &bob.primary_key, &Password::empty(), &alice.primary_key, SignatureType::CertGeneric).unwrap();
+        .sign_third_party(&mut rng(), &bob.primary_key, &Password::empty(), &alice.primary_key, SignatureType::CertGeneric).unwrap();
     old.details.users[0].signatures.extend(third_party.signatures);
     let mut update = old.clone();
     update.details.users.truncate(1);

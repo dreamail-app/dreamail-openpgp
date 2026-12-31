@@ -27,7 +27,7 @@ PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 # Crates that publish no licence file: texts taken from upstream (licenses/README.md).
 SUPPLIED: dict[str, str] = {}
 # Crates with no licence text anywhere upstream (licenses/README.md says why).
-ACKNOWLEDGED = {"cx448"}
+ACKNOWLEDGED: set[str] = set()
 
 
 def metadata(target: str) -> dict:
