@@ -173,7 +173,9 @@ fn secs(t: pgp::types::Timestamp) -> u64 {
 /// near-practical collisions). Self-signatures and bindings: MD5 and
 /// RIPEMD-160 are refused, SHA-1 is accepted, because many long-lived keys
 /// still carry SHA-1 self-signatures and rPGP checks them with
-/// collision-detecting SHA-1 (`sha1-checked`).
+/// collision-detecting SHA-1 (`sha1-checked`). On ECDSA keys rPGP itself
+/// (since 0.23) also requires a hash as long as the curve: a shorter one
+/// does not verify.
 fn data_hash_ok(sig: &Signature) -> bool {
     !matches!(sig.hash_alg(), None | Some(HashAlgorithm::Md5 | HashAlgorithm::Ripemd160 | HashAlgorithm::Sha1))
 }
@@ -853,7 +855,7 @@ pub fn decrypt(
     let ring = decryption_ring(&usable, &password);
     let (mut decrypted, _) = parsed
         .decrypt_the_ring(ring, true)
-        .map_err(|e| map_decrypt_error(e, addressed))?;
+        .map_err(|e| map_decrypt_error(e, &addressed, &password))?;
     // Compressed, or signed-then-compressed, possibly nested a few times.
     // rPGP reports failures seen while it parses our layers' trailing data
     // only as "unexpected trailing bytes", so the layers note what they were.
@@ -1083,7 +1085,7 @@ fn decryption_options() -> DecryptionOptions {
     DecryptionOptions::new().enable_gnupg_aead()
 }
 
-/// Which of our keys the message is for, and whether such a key is
+/// Which of our keys the message is for, and which of them are
 /// passphrase-protected. Refuses legacy SED (no integrity protection),
 /// too many session-key packets, and recipients we would only reach through
 /// an X448 key.
@@ -1091,8 +1093,8 @@ fn decryption_options() -> DecryptionOptions {
 /// addressed component under weak protection (`weak_protection`). Such a
 /// key's other addressed components count as weak too, so a key is never
 /// addressed yet missing from the ring.
-fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
-              -> Result<(Recipients, Vec<bool>), EngineError> {
+fn recipients<'a>(message: &Message<'_>, secrets: &'a [SignedSecretKey])
+                  -> Result<(Recipients<'a>, Vec<bool>), EngineError> {
     let Message::Encrypted { esk, edata, .. } = message else { return Err(EngineError::Malformed) };
     if matches!(edata, Edata::SymEncryptedData { .. }) {
         return Err(EngineError::NotIntegrityProtected);
@@ -1100,7 +1102,7 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
     if esk.len() > MAX_SESSION_KEYS {
         return Err(EngineError::Malformed);
     }
-    let mut found = Recipients { addressed: false, locked: false, refused: false, weak: false,
+    let mut found = Recipients { addressed: false, locked: Vec::new(), refused: false, weak: false,
                                  gnupg_aead: matches!(edata, Edata::GnupgAeadData { .. }) };
     let pkesks: Vec<_> = esk.iter().filter_map(|e| match e {
         Esk::PublicKeyEncryptedSessionKey(p) => Some(p),
@@ -1110,18 +1112,16 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
     for key in secrets {
         // (refused algorithm, weak protection, locked) of each addressed component.
         let mut matched = Vec::new();
-        for pkesk in &pkesks {
-            if pkesk.match_identity(&key.primary_key) {
-                let params = key.primary_key.secret_params();
-                matched.push((refused_algorithm(key.primary_key.algorithm()),
-                              weak_protection(params), params.is_encrypted()));
-            }
-            for sub in &key.secret_subkeys {
-                if pkesk.match_identity(&sub.key) {
-                    let params = sub.key.secret_params();
-                    matched.push((refused_algorithm(sub.key.algorithm()),
-                                  weak_protection(params), params.is_encrypted()));
-                }
+        if pkesks.iter().any(|p| p.match_identity(&key.primary_key)) {
+            let params = key.primary_key.secret_params();
+            matched.push((refused_algorithm(key.primary_key.algorithm()), weak_protection(params),
+                          params.is_encrypted().then_some(Locked::Primary(&key.primary_key))));
+        }
+        for sub in &key.secret_subkeys {
+            if pkesks.iter().any(|p| p.match_identity(&sub.key)) {
+                let params = sub.key.secret_params();
+                matched.push((refused_algorithm(sub.key.algorithm()), weak_protection(params),
+                              params.is_encrypted().then_some(Locked::Subkey(&sub.key))));
             }
         }
         // A weak component is never unlocked, even on a refused algorithm:
@@ -1143,12 +1143,27 @@ fn recipients(message: &Message<'_>, secrets: &[SignedSecretKey])
     Ok((found, excluded))
 }
 
-#[derive(Clone, Copy)]
-struct Recipients {
+/// An addressed component under a passphrase.
+enum Locked<'a> {
+    Primary(&'a pgp::packet::SecretKey),
+    Subkey(&'a pgp::packet::SecretSubkey),
+}
+
+impl Locked<'_> {
+    fn opens(&self, password: &Password) -> bool {
+        match self {
+            Locked::Primary(key) => key.unlock(password, |_, _| Ok(())),
+            Locked::Subkey(key) => key.unlock(password, |_, _| Ok(())),
+        }
+        .is_ok()
+    }
+}
+
+struct Recipients<'a> {
     /// One of our supported keys is a recipient.
     addressed: bool,
-    /// Such a key is passphrase-protected.
-    locked: bool,
+    /// Those of them that are passphrase-protected, once each.
+    locked: Vec<Locked<'a>>,
     /// One of our keys is a recipient, but only through a refused algorithm.
     refused: bool,
     /// One of our keys is a recipient, but it is under malleable or legacy
@@ -1158,26 +1173,31 @@ struct Recipients {
     gnupg_aead: bool,
 }
 
-impl Recipients {
-    fn note(&mut self, refused: bool, weak: bool, locked: bool) {
+impl<'a> Recipients<'a> {
+    fn note(&mut self, refused: bool, weak: bool, locked: Option<Locked<'a>>) {
         if refused {
             self.refused = true;
         } else if weak {
             self.weak = true;
         } else {
             self.addressed = true;
-            self.locked |= locked;
+            self.locked.extend(locked);
         }
     }
 }
 
 /// rPGP reports "no usable key" (including a wrong passphrase, which leaves
 /// the key unusable) as `MissingKey`; which one it was follows from whether
-/// a recipient key is ours and locked.
-fn map_decrypt_error(error: PgpError, found: Recipients) -> EngineError {
+/// a recipient key is ours and stays locked. It says the same of a session
+/// key that does not decrypt or, since 0.23, does not fit the cipher in
+/// SEIPD v2's unauthenticated header: with the right passphrase that is
+/// damage or tampering, never a wrong passphrase.
+fn map_decrypt_error(error: PgpError, found: &Recipients<'_>, password: &Password) -> EngineError {
     match error {
         PgpError::MissingKey if !found.addressed => EngineError::NoSecretKey,
-        PgpError::MissingKey if found.locked => EngineError::PassphraseRequired,
+        PgpError::MissingKey if found.locked.iter().any(|key| !key.opens(password)) => {
+            EngineError::PassphraseRequired
+        }
         _ => content_error(&error, found.gnupg_aead),
     }
 }

@@ -387,6 +387,58 @@ fn weak_hashes_are_unsupported() {
     assert!(good_signer(&engine::verify_detached(data, &sha256, &certs, now()).unwrap()));
 }
 
+/// Signs like the wrapped ECDSA key but accepts a digest shorter than the
+/// curve, which rPGP refuses: leading zeros leave the signed integer as is.
+#[derive(Debug)]
+struct ShortHash<'a>(&'a pgp::packet::SecretKey);
+
+impl KeyDetails for ShortHash<'_> {
+    fn version(&self) -> pgp::types::KeyVersion { self.0.version() }
+    fn legacy_key_id(&self) -> pgp::types::KeyId { self.0.legacy_key_id() }
+    fn fingerprint(&self) -> pgp::types::Fingerprint { self.0.fingerprint() }
+    fn algorithm(&self) -> pgp::crypto::public_key::PublicKeyAlgorithm { self.0.algorithm() }
+    fn created_at(&self) -> Timestamp { self.0.created_at() }
+    fn legacy_v3_expiration_days(&self) -> Option<u16> { None }
+    fn public_params(&self) -> &pgp::types::PublicParams { self.0.public_params() }
+}
+
+impl pgp::types::SigningKey for ShortHash<'_> {
+    fn hash_alg(&self) -> HashAlgorithm { HashAlgorithm::Sha256 }
+    fn sign(&self, pw: &Password, _: HashAlgorithm, digest: &[u8])
+            -> pgp::errors::Result<pgp::types::SignatureBytes> {
+        let padded = [vec![0; 48 - digest.len()], digest.to_vec()].concat();
+        self.0.sign(pw, HashAlgorithm::Sha384, &padded)
+    }
+}
+
+/// An ECDSA hash shorter than the curve does not verify (rPGP since 0.23,
+/// RFC 9580 §5.2.3.2): the data signature is bad, the certificate broken.
+#[test]
+fn an_ecdsa_hash_shorter_than_the_curve_does_not_verify() {
+    let key = make(Spec { primary: KeyType::ECDSA(ECCCurve::P384), hash: HashAlgorithm::Sha384,
+                          ..Default::default() });
+    let data = b"payload";
+    let base = DetachedSignature::sign_binary_data(&mut rng(), &key.primary_key, &Password::empty(),
+                                                   HashAlgorithm::Sha384, &data[..]).unwrap();
+    for (hash, good) in [(HashAlgorithm::Sha384, true), (HashAlgorithm::Sha256, false)] {
+        let mut config = base.signature.config().unwrap().clone();
+        config.hash_alg = hash;
+        let sig = armor_sig(config.sign(&ShortHash(&key.primary_key), &Password::empty(), &data[..]).unwrap());
+        let result = engine::verify_detached(data, &sig, &public_armor(&key), now()).unwrap();
+        assert_eq!(good_signer(&result), good, "{hash:?}");
+        assert_eq!(result == [SignatureResult::Bad], !good, "{hash:?}");
+
+        let mut cert = key.to_public_key();
+        let user = &mut cert.details.users[0];
+        let mut config = user.signatures[0].config().unwrap().clone();
+        config.hash_alg = hash;
+        user.signatures = vec![config.sign_certification(&ShortHash(&key.primary_key), &cert.primary_key,
+            &Password::empty(), Tag::UserId, &user.id).unwrap()];
+        assert_eq!(engine::inspect_keys(&armor_public(&cert), now()).unwrap()[0].validity,
+                   if good { Validity::Valid } else { Validity::Broken }, "{hash:?}");
+    }
+}
+
 #[test]
 fn signature_times_are_checked() {
     let alice = generate("Alice <alice@example.org>", None);
@@ -741,22 +793,34 @@ fn tampered_ciphertext_is_an_integrity_failure() {
 /// uses them. An edited one must read as an integrity failure, never as
 /// something softer like `unsupported` (Camellia-256 and Twofish have the
 /// same key size as AES-256, so they reach the AEAD step; an unknown AEAD
-/// octet makes rPGP's nonce set-up fail).
+/// octet makes rPGP's nonce set-up fail). A cipher the session key does not
+/// fit is `malformed`. With a locked key and the right passphrase the
+/// verdicts are the same: none reads as a wrong passphrase.
 #[test]
 fn an_edited_seipd_v2_header_is_an_integrity_failure() {
     let bob = generate("Bob <bob@example.net>", None);
-    let msg = encrypt_with(&bob, None, true, b"secret", None, false);
-    assert_eq!(packets(&msg)[1].1[..3], [2, 9, 2], "v2, AES-256, OCB");
-    for (what, at, value) in [("Camellia-256", 1, 13), ("Twofish", 1, 10), ("EAX", 2, 1),
-                              ("GCM", 2, 3), ("unknown AEAD", 2, 0x7f), ("no AEAD", 2, 0)] {
+    let carol = generate("Carol <carol@example.net>", Some("pw"));
+    use EngineError::{Malformed, NotIntegrityProtected};
+    for ((what, at, value, verdict), (key, pw)) in [
+        ("Camellia-256", 1, 13, NotIntegrityProtected), ("Twofish", 1, 10, NotIntegrityProtected),
+        ("EAX", 2, 1, NotIntegrityProtected), ("GCM", 2, 3, NotIntegrityProtected),
+        ("unknown AEAD", 2, 0x7f, NotIntegrityProtected), ("no AEAD", 2, 0, NotIntegrityProtected),
+        ("AES-128", 1, 7, Malformed), ("unknown cipher", 1, 99, Malformed),
+    ].into_iter().flat_map(|case| [(case, (&bob, "")), (case, (&carol, "pw"))]) {
+        let msg = encrypt_with(key, None, true, b"secret", None, false);
+        assert_eq!(packets(&msg)[1].1[..3], [2, 9, 2], "v2, AES-256, OCB");
         let bad: Vec<u8> = packets(&msg).into_iter().flat_map(|(tag, mut body)| {
             if tag == 18 {
                 body[at] = value;
             }
             packet(tag, &body)
         }).collect();
-        assert_eq!(engine::decrypt(&bad, &secret_armor(&bob), b"", b"", now()).map(|_| ()),
-                   Err(EngineError::NotIntegrityProtected), "{what}");
+        assert_eq!(engine::decrypt(&bad, &secret_armor(key), pw.as_bytes(), b"", now()).map(|_| ()),
+                   Err(verdict), "{what}, passphrase {pw:?}");
+        if !pw.is_empty() {
+            assert_eq!(engine::decrypt(&bad, &secret_armor(key), b"wrong", b"", now()).map(|_| ()),
+                       Err(EngineError::PassphraseRequired), "{what}");
+        }
     }
 }
 
